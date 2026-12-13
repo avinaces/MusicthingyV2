@@ -20,6 +20,8 @@ public class SettingsManager
     public PauseAtZeroVolumeSetting PauseAtZeroVolume { get; }
     public PauseOnAudioDeviceDisconnectSetting PauseOnAudioDeviceDisconnect { get; }
     public PauseWhenOtherMediaPlaysSetting PauseWhenOtherMediaPlays { get; }
+    public AutoPlayOnStartupSetting AutoPlayOnStartup { get; }
+    public WordSyncedLyricsSetting WordSyncedLyrics { get; }
     public ExportDataSetting ExportData { get; }
 
     private readonly IEnumerable<ISetting> _allSettings;
@@ -39,6 +41,8 @@ public class SettingsManager
         PauseAtZeroVolume = GetSetting<PauseAtZeroVolumeSetting>();
         PauseOnAudioDeviceDisconnect = GetSetting<PauseOnAudioDeviceDisconnectSetting>();
         PauseWhenOtherMediaPlays = GetSetting<PauseWhenOtherMediaPlaysSetting>();
+        AutoPlayOnStartup = GetSetting<AutoPlayOnStartupSetting>();
+        WordSyncedLyrics = GetSetting<WordSyncedLyricsSetting>();
         ExportData = GetSetting<ExportDataSetting>();
     }
 

@@ -2,94 +2,288 @@
 <ContentView xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
              x:Class="Musicthingy.Views.EditTrackLyricsTab"
-             xmlns:toolkit="http://schemas.microsoft.com/dotnet/2022/maui/toolkit">
+             xmlns:views="clr-namespace:Musicthingy.Views"
+             x:Name="TabRoot"
+             x:DataType="views:EditLyricsForm">
 
-    <Grid RowDefinitions="Auto, *">
-        <Border Grid.Row="0" BackgroundColor="{DynamicResource CardColor}" Stroke="{DynamicResource BorderColor}" StrokeThickness="1" StrokeShape="RoundRectangle 12" Padding="16" Margin="0,0,0,16">
-            <VerticalStackLayout Spacing="12">
+    <!-- ROUND 15: the whole tab remade. The old page had one automatic button
+         + a text editor; the fetch was a black box (one silent winner, no way
+         to see the records the tiers chose between - the "weird version with
+         one language per line" was unexplainable and unfixable from here).
+         The new page: a search that lists EVERY LRCLIB record with badges,
+         score and lyrics preview, an Apply per candidate, and a word-synced
+         YAML pane that can be inspected, validated, generated from, or
+         pasted into with your own file. -->
 
-                <Grid ColumnDefinitions="*, Auto" ColumnSpacing="12">
-                    <Button Grid.Column="0" Text="Search Online (Auto)" Command="{Binding SearchOnlineCommand}" BackgroundColor="{DynamicResource PrimaryButtonColor}" TextColor="{DynamicResource PrimaryButtonText}" CornerRadius="8" HeightRequest="48"/>
+    <Grid RowDefinitions="*, 8">
+        <ScrollView Grid.Row="0" VerticalScrollBarVisibility="Never">
+            <VerticalStackLayout Spacing="12" Padding="0,0,0,16">
 
-                    <!-- The helper handles the Icon Tint Color logic -->
-                    <BoxView x:Name="SettingsColorHelper" Color="{DynamicResource SecondaryButtonText}" IsVisible="False">
-                        <BoxView.Triggers>
-                            <DataTrigger TargetType="BoxView" Binding="{Binding IsAdvancedOpen}" Value="True">
-                                <Setter Property="Color" Value="{DynamicResource PrimaryButtonText}" />
-                            </DataTrigger>
-                        </BoxView.Triggers>
-                    </BoxView>
+                <!-- ============ Search card ============ -->
+                <Border BackgroundColor="{DynamicResource CardColor}" Stroke="{DynamicResource BorderColor}" StrokeThickness="1" StrokeShape="RoundRectangle 12" Padding="16">
+                    <VerticalStackLayout Spacing="12">
 
-                    <!-- The button handles the Background Color logic -->
-                    <ImageButton Grid.Column="1" 
-                        Source="settings_icon.png" 
-                        Command="{Binding ToggleAdvancedCommand}" 
-                        WidthRequest="48" 
-                        HeightRequest="48" 
-                        BackgroundColor="{DynamicResource BorderColor}" 
-                        CornerRadius="8" 
+                        <Grid ColumnDefinitions="*, Auto" ColumnSpacing="12">
+                            <Button Grid.Column="0"
+                                    Text="Advanced Search"
+                                    Command="{Binding SearchOnlineCommand}"
+                                    BackgroundColor="{DynamicResource PrimaryButtonColor}"
+                                    TextColor="{DynamicResource PrimaryButtonText}"
+                                    CornerRadius="8"
+                                    HeightRequest="44"/>
+                            <Button Grid.Column="1"
+                                    Text="Quick Apply"
+                                    Command="{Binding QuickSearchCommand}"
+                                    BackgroundColor="{DynamicResource BorderColor}"
+                                    TextColor="{DynamicResource TextColor}"
+                                    CornerRadius="8"
+                                    HeightRequest="44"/>
+                        </Grid>
+
+                        <Grid ColumnDefinitions="*, *" ColumnSpacing="12">
+                            <Entry Text="{Binding SearchTitle, Mode=TwoWay}"
+                                   Placeholder="Title"
+                                   TextColor="{DynamicResource TextColor}"/>
+                            <Entry Grid.Column="1"
+                                   Text="{Binding SearchArtist, Mode=TwoWay}"
+                                   Placeholder="Artist"
+                                   TextColor="{DynamicResource TextColor}"/>
+                        </Grid>
+
+                        <ActivityIndicator IsRunning="{Binding IsSearching}"
+                                           Color="{DynamicResource AccentColor}"
+                                           HeightRequest="24"
+                                           IsVisible="{Binding IsSearching}"/>
+
+                        <Label Text="{Binding SearchStatus}"
+                               TextColor="{DynamicResource MutedColor}"
+                               FontSize="13"
+                               LineBreakMode="WordWrap"/>
+
+                    </VerticalStackLayout>
+                </Border>
+
+                <!-- ============ Candidate list ============ -->
+                <Border IsVisible="{Binding ShowCandidates}"
+                        BackgroundColor="{DynamicResource CardColor}"
+                        Stroke="{DynamicResource BorderColor}"
+                        StrokeThickness="1"
+                        StrokeShape="RoundRectangle 12"
                         Padding="12">
+                    <VerticalStackLayout Spacing="10">
 
-                        <ImageButton.Behaviors>
-                            <toolkit:IconTintColorBehavior TintColor="{Binding Color, Source={x:Reference SettingsColorHelper}}" />
-                        </ImageButton.Behaviors>
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="8">
+                            <Label Text="Candidates"
+                                   TextColor="{DynamicResource TitleColor}"
+                                   FontAttributes="Bold"
+                                   FontSize="15"/>
+                            <Label Grid.Column="1"
+                                   Text="{Binding Candidates.Count, StringFormat='{}{0} records'}"
+                                   TextColor="{DynamicResource MutedColor}"
+                                   FontSize="12"
+                                   HorizontalOptions="End"/>
+                        </Grid>
 
-                        <ImageButton.Triggers>
-                            <DataTrigger TargetType="ImageButton" Binding="{Binding IsAdvancedOpen}" Value="True">
-                                <Setter Property="BackgroundColor" Value="{DynamicResource PrimaryButtonColor}"/>
-                            </DataTrigger>
-                        </ImageButton.Triggers>
+                        <!-- Bounded height: a long candidate list scrolls
+                             inside the card instead of stretching the sheet;
+                             MAUI's collection children are measured before
+                             the cap is applied, so HeightRequest + the
+                             ScrollView keep the layout stable. -->
+                        <ScrollView HeightRequest="340">
+                            <VerticalStackLayout BindableLayout.ItemsSource="{Binding CandidateViews}" Spacing="8">
+                                <BindableLayout.ItemTemplate>
+                                    <DataTemplate x:DataType="views:LyricsCandidateViewModel">
+                                        <Border BackgroundColor="{DynamicResource SurfaceRaised}"
+                                                Stroke="{DynamicResource BorderColor}"
+                                                StrokeThickness="1"
+                                                StrokeShape="RoundRectangle 10"
+                                                Padding="12">
 
-                    </ImageButton>
-                </Grid>
+                                            <!-- Tap anywhere = select + preview + apply. The pane binds the
+                                                 form as BindingContext; the ancestor walk finds the
+                                                 EditTrackLyricsTab ContentView and its form. -->
+                                            <Border.GestureRecognizers>
+                                                <TapGestureRecognizer NumberOfTapsRequired="1"
+                                                                        Command="{Binding BindingContext.ApplyCandidateCommand, Source={x:Reference TabRoot}}"
+                                                                        CommandParameter="{Binding Record}"/>
+                                            </Border.GestureRecognizers>
 
-                <VerticalStackLayout Spacing="16" IsVisible="{Binding IsAdvancedOpen}" Margin="0,8,0,0">
-                    <BoxView HeightRequest="1" Color="{DynamicResource BorderColor}" />
+                                            <VerticalStackLayout Spacing="6">
+                                                <Grid ColumnDefinitions="*, Auto" ColumnSpacing="8">
+                                                    <VerticalStackLayout Grid.Column="0" Spacing="2">
+                                                        <Label Text="{Binding Record.TrackName}"
+                                                               TextColor="{DynamicResource TitleColor}"
+                                                               FontSize="15"
+                                                               FontAttributes="Bold"
+                                                               LineBreakMode="TailTruncation"/>
+                                                        <Label Text="{Binding Record.ArtistName}"
+                                                               TextColor="{DynamicResource MutedColor}"
+                                                               FontSize="12"
+                                                               LineBreakMode="TailTruncation"/>
+                                                    </VerticalStackLayout>
+                                                    <Label Grid.Column="1"
+                                                           Text="{Binding Record.Score, StringFormat='{}{0} pts'}"
+                                                           TextColor="{DynamicResource MutedColor}"
+                                                           FontSize="11"
+                                                           VerticalOptions="Start"/>
+                                                </Grid>
 
-                    <!-- Let M3 handle the floating label placeholders natively -->
-                    <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
-                        <Entry Grid.Column="0" 
-                               Text="{Binding SearchTitle}" 
-                               Placeholder="Title" 
-                               TextColor="{DynamicResource TextColor}" />
+                                                <!-- Badges: word-sync (accent),
+                                                     line-sync, plain - a
+                                                     record can carry both
+                                                     lyric kinds, so these
+                                                     are triggers, not
+                                                     converters. -->
+                                                <HorizontalStackLayout Spacing="6">
+                                                    <Border StrokeThickness="0" BackgroundColor="{DynamicResource AccentColor}" StrokeShape="RoundRectangle 8" Padding="8,3" IsVisible="{Binding Record.WordSynced}">
+                                                        <Label Text="Word-Synced" TextColor="{DynamicResource PrimaryButtonText}" FontSize="10" FontAttributes="Bold"/>
+                                                    </Border>
+                                                    <Border StrokeThickness="0" BackgroundColor="{DynamicResource BorderColor}" StrokeShape="RoundRectangle 8" Padding="8,3">
+                                                        <Border.Triggers>
+                                                            <DataTrigger TargetType="Border" Binding="{Binding Record.SyncedLyrics}" Value="{x:Null}">
+                                                                <Setter Property="IsVisible" Value="False"/>
+                                                            </DataTrigger>
+                                                        </Border.Triggers>
+                                                        <Label Text="Line-Synced" TextColor="{DynamicResource TextColor}" FontSize="10"/>
+                                                    </Border>
+                                                    <Border StrokeThickness="0" BackgroundColor="{DynamicResource BorderColor}" StrokeShape="RoundRectangle 8" Padding="8,3">
+                                                        <Border.Triggers>
+                                                            <DataTrigger TargetType="Border" Binding="{Binding Record.PlainLyrics}" Value="{x:Null}">
+                                                                <Setter Property="IsVisible" Value="False"/>
+                                                            </DataTrigger>
+                                                        </Border.Triggers>
+                                                        <Label Text="Plain Text" TextColor="{DynamicResource TextColor}" FontSize="10"/>
+                                                    </Border>
+                                                </HorizontalStackLayout>
 
-                        <Entry Grid.Column="1" 
-                               Text="{Binding SearchArtist}" 
-                               Placeholder="Artist" 
-                               TextColor="{DynamicResource TextColor}" />
+                                                <!-- Lyrics preview: first lines, already-fetched -->
+                                                <Label Text="{Binding PreviewText}"
+                                                       TextColor="{DynamicResource MutedColor}"
+                                                       FontSize="12"
+                                                       LineBreakMode="WordWrap"
+                                                       MaxLines="3"
+                                                       Margin="0,2,0,0"/>
+                                                <Label Text="{Binding SourceLine}"
+                                                       TextColor="{DynamicResource MutedColor}"
+                                                       FontSize="10"
+                                                       Margin="0,2,0,0"/>
+
+                                                <Button Text="Apply"
+                                                        Command="{Binding BindingContext.ApplyCandidateCommand, Source={x:Reference TabRoot}}"
+                                                        CommandParameter="{Binding Record}"
+                                                        BackgroundColor="{DynamicResource PrimaryButtonColor}"
+                                                        TextColor="{DynamicResource PrimaryButtonText}"
+                                                        CornerRadius="6"
+                                                        HeightRequest="32"
+                                                        Margin="0,4,0,0"
+                                                        HorizontalOptions="End"/>
+                                            </VerticalStackLayout>
+
+                                        </Border>
+                                    </DataTemplate>
+                                </BindableLayout.ItemTemplate>
+
+                                <BindableLayout.EmptyView>
+                                    <Label Text="No candidates yet — run a search above."
+                                           TextColor="{DynamicResource MutedColor}"
+                                           FontSize="13"
+                                           Padding="8"/>
+                                </BindableLayout.EmptyView>
+                            </VerticalStackLayout>
+                        </ScrollView>
+
+                    </VerticalStackLayout>
+                </Border>
+
+                <!-- ============ Word-synced YAML pane ============ -->
+                <Border BackgroundColor="{DynamicResource CardColor}"
+                        Stroke="{DynamicResource BorderColor}"
+                        StrokeThickness="1"
+                        StrokeShape="RoundRectangle 12"
+                        Padding="16">
+                    <VerticalStackLayout Spacing="10">
+
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="8">
+                            <Label Text="Word-Synced YAML"
+                                   TextColor="{DynamicResource TitleColor}"
+                                   FontAttributes="Bold"
+                                   FontSize="15"
+                                   VerticalOptions="Center"/>
+                            <Button Grid.Column="1"
+                                    Text="Show / Hide"
+                                    Command="{Binding ToggleYamlPaneCommand}"
+                                    BackgroundColor="Transparent"
+                                    TextColor="{DynamicResource AccentColor}"
+                                    FontSize="12"
+                                    Padding="6,2"
+                                    HorizontalOptions="End"
+                                    VerticalOptions="Center"/>
+                        </Grid>
+
+                        <Label Text="{Binding LyricsFileStatus}"
+                               TextColor="{DynamicResource MutedColor}"
+                               FontSize="12"
+                               LineBreakMode="WordWrap"/>
+
+                        <!-- The editable YAML: validated live; paste your own
+                             lyricsfile here, or empty it to fall back to the
+                             LRC text. -->
+                        <Editor IsVisible="{Binding IsYamlPaneOpen}"
+                                Text="{Binding LyricsFileEdit, Mode=TwoWay}"
+                                TextColor="{DynamicResource TextColor}"
+                                BackgroundColor="{DynamicResource SurfaceRaised}"
+                                FontSize="12"
+                                AutoSize="Disabled"
+                                HeightRequest="180"
+                                Margin="0,2,0,4"
+                                IsTextPredictionEnabled="False"
+                                IsSpellCheckEnabled="False"/>
+
+                        <HorizontalStackLayout Spacing="8" IsVisible="{Binding IsYamlPaneOpen}">
+                            <Button Text="Generate LRC from YAML"
+                                    Command="{Binding GenerateLrcFromYamlCommand}"
+                                    BackgroundColor="{DynamicResource BorderColor}"
+                                    TextColor="{DynamicResource TextColor}"
+                                    CornerRadius="6"
+                                    FontSize="12"
+                                    HeightRequest="32"
+                                    Padding="12,0"/>
+                        </HorizontalStackLayout>
+
+                    </VerticalStackLayout>
+                </Border>
+
+                <!-- ============ Lyrics editor ============ -->
+                <Border BackgroundColor="{DynamicResource CardColor}"
+                        Stroke="{DynamicResource BorderColor}"
+                        StrokeThickness="1"
+                        StrokeShape="RoundRectangle 8"
+                        Padding="0">
+                    <Grid RowDefinitions="Auto, *">
+                        <Label Grid.Row="0"
+                               Text="Lyrics (LRC or plain text)"
+                               TextColor="{DynamicResource MutedColor}"
+                               FontSize="12"
+                               Margin="12,8,12,0"/>
+                        <!-- AutoSize Disabled + fixed height => scrollable
+                             instead of pushing the sheet boundaries out -->
+                        <Editor x:Name="LyricsEditor"
+                                Grid.Row="1"
+                                Text="{Binding LyricsText, Mode=TwoWay}"
+                                TextColor="{DynamicResource TextColor}"
+                                BackgroundColor="Transparent"
+                                VerticalOptions="Fill"
+                                HorizontalOptions="Fill"
+                                Margin="12,4,12,12"
+                                FontSize="14"
+                                IsTextPredictionEnabled="False"
+                                IsSpellCheckEnabled="False"
+                                AutoSize="Disabled"
+                                HeightRequest="250"/>
                     </Grid>
-
-                    <Picker SelectedItem="{Binding SearchType}" 
-                            Title="Preferred Format"
-                            TextColor="{DynamicResource TextColor}">
-                        <Picker.ItemsSource>
-                            <x:Array Type="{x:Type x:String}">
-                                <x:String>Timed Lyrics (LRC)</x:String>
-                                <x:String>Plain Text (Untimed)</x:String>
-                            </x:Array>
-                        </Picker.ItemsSource>
-                    </Picker>
-                </VerticalStackLayout>
-
-                <ActivityIndicator IsRunning="{Binding IsSearching}" Color="{DynamicResource AccentColor}" HeightRequest="24" IsVisible="{Binding IsSearching}" Margin="0,4,0,0"/>
+                </Border>
 
             </VerticalStackLayout>
-        </Border>
-
-        <Border Grid.Row="1" BackgroundColor="{DynamicResource CardColor}" Stroke="{DynamicResource BorderColor}" StrokeThickness="1" StrokeShape="RoundRectangle 8" Padding="0">
-            <!-- Set AutoSize="Disabled" and fixed HeightRequest so it becomes scrollable instead of pushing the sheet boundaries out -->
-            <Editor x:Name="LyricsEditor" 
-                    Text="{Binding LyricsText}" 
-                    TextColor="{DynamicResource TextColor}" 
-                    BackgroundColor="Transparent" 
-                    VerticalOptions="Fill" 
-                    HorizontalOptions="Fill" 
-                    Margin="12" 
-                    FontSize="14" 
-                    IsTextPredictionEnabled="False" 
-                    IsSpellCheckEnabled="False"
-                    AutoSize="Disabled"
-                    HeightRequest="250" />
-        </Border>
+        </ScrollView>
     </Grid>
 </ContentView>

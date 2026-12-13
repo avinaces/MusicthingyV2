@@ -29,7 +29,11 @@ public partial class EditTrackSheet : ContentView, IBottomSheet
         // playlist name, which the user saw in the sheet and which produced
         // LRCLIB queries like "Song Favorites".
         LyricsTab.BindingContext = new EditLyricsForm(
-            track.Lyrics ?? "", track.Title, track.ExternalArtist ?? "", track.Url, track.Duration);
+            track.Lyrics ?? "", track.Title, track.ExternalArtist ?? "", track.Url, track.Duration,
+            // ROUND 14.2: the track's current lyricsfile starts in the form, so
+            // a manual text edit + save PRESERVES word sync instead of clearing
+            // it; a new online search replaces it (see EditLyricsForm).
+            track.LyricsFile);
         TagsTab.BindingContext = new EditTagsForm(track.Tags.ToList(), allTags);
 
         // Pre-select the requested tab
@@ -70,8 +74,12 @@ public partial class EditTrackSheet : ContentView, IBottomSheet
         if (int.TryParse(generalForm.EditEndTime, out int end)) _originalTrack.EndTime = end;
         else _originalTrack.EndTime = null;
 
-        // Apply Lyrics
+        // Apply Lyrics. ROUND 14.2: the raw lyricsfile captured by the tab's
+        // online search rides along (the form starts from the track's current
+        // file, so a manual edit keeps it and a new search replaces/clears it
+        // - the same "never keep a stale file" rule as FindLyricsAsync).
         _originalTrack.Lyrics = lyricsForm.LyricsText;
+        _originalTrack.LyricsFile = lyricsForm.LyricsFileText;
 
         // Apply Tags
         _originalTrack.Tags.Clear();

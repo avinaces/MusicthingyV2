@@ -364,6 +364,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _searchService = searchService;
         _updateService = updateService;
 
+        // ROUND 14 (word-synced lyrics): mirror the setting into the VM and
+        // keep it live - a settings toggle re-parses the current track so the
+        // lyrics view switches between line-synced and word-synced rendering
+        // immediately. The subscription lives for the VM's lifetime (the VM is
+        // a singleton; the setting object is too - no leak).
+        WordSyncEnabled = settingsManager.WordSyncedLyrics.Value;
+        settingsManager.WordSyncedLyrics.PropertyChanged += (_, _) =>
+        {
+            bool enabled = settingsManager.WordSyncedLyrics.Value;
+            if (WordSyncEnabled == enabled)
+                return;
+            WordSyncEnabled = enabled;
+            RefreshLyricsView();
+        };
+
 
         _cleanupOldInstances?.Invoke();
         _cleanupOldInstances = CleanupMedia;

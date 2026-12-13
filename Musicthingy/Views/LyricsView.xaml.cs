@@ -2,13 +2,13 @@ using Microsoft.Maui.Controls;
 using Microsoft.Maui.Controls.Shapes;
 using Musicthingy.Effects;
 using Musicthingy.Models;
+using Musicthingy.ViewModels;
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
 
 namespace Musicthingy.Views;
-
 /// <summary>
 /// Self-contained lyrics display for the mobile player pane.
 /// Owns the three mutually-exclusive lyric states:
@@ -112,6 +112,33 @@ public partial class LyricsView : ContentView
     private bool _lastStylePassFollowing;
     private int _lastStylePassCount = -1;
 
+    // ===================== ROUND 14: word-synced (karaoke) cursor =====================
+    // When the active line carries per-word timings (LRCLIB lyricsfile) and
+    // the user enabled the feature, its rows render as a FormattedString with
+    // one span per word: sung words bright, the current word accent-colored,
+    // upcoming words muted. A 60ms dispatcher timer moves the cursor - it
+    // reads the VM position (no events, no fan-out) and only touches the view
+    // when the active word INDEX actually changed, so a paused or between-
+    // words tick costs one comparison. Everything detaches on Unloaded,
+    // collection rebuilds and when the active line moves away.
+    private Microsoft.Maui.Dispatching.IDispatcherTimer? _wordCursorTimer;
+    private VerticalStackLayout? _karaokeBlock;
+    private TimedLyric? _karaokeLyric;
+    private List<LyricWord>? _karaokeWords;
+
+    // ROUND 15 (the deleted-line fix): each mapped row carries its PLAIN text.
+    // MAUI's Label nulls Text when a FormattedText is assigned (Label.cs:
+    // "if (newvalue != null) label.Text = null;") - the old detach relied on a
+    // fallback to the preserved Text that does not exist, so every finished
+    // karaoke line rendered EMPTY and collapsed to zero height (the "line gets
+    // deleted" report). The cached string is the only way back to plain text.
+    private List<(Label Row, string PlainText, List<(int WordIndex, string Text)> Spans)> _karaokeRows = new();
+    private int _activeWordIndex = -1;
+    private double _lastWordCursorPosMs = -1;
+    private Color _karaokeSung = Colors.White;
+    private Color _karaokeCurrent = Colors.White;
+    private Color _karaokeUpcoming = Colors.Gray;
+
     // Per-wrapped-row splitting: attached state on each line block recording
     // the label width (dp) at which its row structure was last computed.
     // -1 = not measured yet. The state lives ON the block, so there is
@@ -138,6 +165,7 @@ public partial class LyricsView : ContentView
         {
             _lastAppliedStyles.Clear(); // labels are recreated - drop stale entries
             _lastStylePassValid = false; // ROUND 13: a rebuild invalidates the no-change guard
+            DetachKaraoke(); // ROUND 14: the mapped rows are dead labels now
         }
 
         if (_restyleScheduled)
@@ -190,6 +218,18 @@ public partial class LyricsView : ContentView
         // re-attach of this view inside a live window.
         EnsureItemsHooked();
         ScheduleDistanceStyles(clearCache: false);
+
+        // ROUND 14: start the karaoke cursor timer. It is always-on while the
+        // view is loaded; every tick early-exits unless word-sync is active
+        // for the current line, so a line-synced library pays nothing but a
+        // 60ms no-op.
+        if (_wordCursorTimer == null)
+        {
+            _wordCursorTimer = Dispatcher.CreateTimer();
+            _wordCursorTimer.Interval = TimeSpan.FromMilliseconds(60);
+            _wordCursorTimer.Tick += OnWordCursorTick;
+        }
+        _wordCursorTimer.Start();
     }
 
     private void OnLyricsUnloaded(object? sender, EventArgs e)
@@ -197,6 +237,10 @@ public partial class LyricsView : ContentView
         if (_hookedCollection != null)
             _hookedCollection.CollectionChanged -= OnLyricsCollectionChanged;
         _hookedCollection = null;
+
+        // ROUND 14: stop the karaoke cursor and detach (restores plain text).
+        _wordCursorTimer?.Stop();
+        DetachKaraoke();
 
         // A re-attached view re-learns everything from the live collection;
         // drop the geometry-learned residual so it cannot leak across trees.
@@ -770,6 +814,35 @@ public partial class LyricsView : ContentView
 
             bool isActive = i == activeIndex;
 
+            // ROUND 14: word-synced (karaoke) rendering for the ACTIVE block.
+            // Attach replaces the rows' colors with per-word spans; detach
+            // restores plain text so the normal styling below applies again.
+            // ROUND 15: the FIRST branch runs for every active line carrying
+            // words; the else-if must catch EVERY OTHER active line (words
+            // gone, feature off, or the active line simply moved to a
+            // line-synced one) - previously "moved to a line-synced line"
+            // left the STALE karaoke spans on the previous block, so its
+            // colors stopped tracking the fade and the spans kept rendering.
+            bool blockKaraoke = false;
+            if (isActive && activeIndex >= 0 &&
+                block.BindingContext is TimedLyric activeLyric &&
+                activeLyric.Words is { Count: > 0 })
+            {
+                if (BindingContext is MainViewModel vm && vm.WordSyncEnabled)
+                {
+                    AttachKaraoke(block, activeLyric);
+                    blockKaraoke = _karaokeBlock == block;
+                }
+                else if (_karaokeBlock != null)
+                {
+                    DetachKaraoke();
+                }
+            }
+            else if (isActive && _karaokeBlock != null)
+            {
+                DetachKaraoke(); // active line moved to a line-synced/no-words line
+            }
+
             foreach (var child in block.Children)
             {
                 if (child is not Label row)
@@ -842,6 +915,25 @@ public partial class LyricsView : ContentView
                     }
                 }
 
+                // ROUND 14: karaoke rows keep the full-contrast block look,
+                // but their COLORS live in the FormattedString spans - skip
+                // the TextColor write so it cannot fight the spans (opacity
+                // and blur still apply: the active block is opacity 1, blur 0,
+                // so in practice these are cached no-ops).
+                if (blockKaraoke)
+                {
+                    if (_lastAppliedStyles.TryGetValue(row, out var lastK) &&
+                        Math.Abs(lastK.Opacity - targetOpacity) < 0.005)
+                    {
+                        SetBlur(row, blur);
+                        continue;
+                    }
+                    row.Opacity = targetOpacity;
+                    SetBlur(row, blur);
+                    _lastAppliedStyles[row] = (targetColor, targetOpacity);
+                    continue;
+                }
+
                 // Skip redundant native updates.
                 if (_lastAppliedStyles.TryGetValue(row, out var last) &&
                     last.Color == targetColor && Math.Abs(last.Opacity - targetOpacity) < 0.005)
@@ -855,6 +947,197 @@ public partial class LyricsView : ContentView
                 SetBlur(row, blur);
                 _lastAppliedStyles[row] = (targetColor, targetOpacity);
             }
+        }
+    }
+
+    // ===================== ROUND 14: karaoke cursor engine =====================
+
+    /// <summary>
+    /// Maps the active line's words onto the block's row labels and renders
+    /// the first cursor state. Words tile the line text exactly (validated at
+    /// parse); row texts are trimmed slices, so each row locates its slice in
+    /// the line text with a forward IndexOf and takes the word overlaps.
+    /// Any row that cannot be located stays plain (line-synced look) instead
+    /// of rendering a wrong karaoke.
+    /// </summary>
+    private void AttachKaraoke(VerticalStackLayout block, TimedLyric lyric)
+    {
+        if (_karaokeBlock == block && _karaokeLyric == lyric)
+            return; // already attached to this exact line - the cursor owns updates
+
+        DetachKaraoke();
+
+        var words = lyric.Words!;
+        string lineText = lyric.Text;
+
+        // Word char ranges in the line text (concatenation == line text).
+        var wordRanges = new List<(int Start, int Length)>(words.Count);
+        int pos = 0;
+        foreach (var w in words)
+        {
+            wordRanges.Add((pos, w.Text.Length));
+            pos += w.Text.Length;
+        }
+        if (pos != lineText.Length)
+            return; // defensive: the parser already guards this
+
+        // Theme colors, resolved once per attach.
+        _karaokeSung = GetThemeColor("OnSurfaceInverse", Color.FromArgb("#F8F9FA"));
+        _karaokeCurrent = GetThemeColor("AccentColor", Color.FromArgb("#7C4DFF"));
+        _karaokeUpcoming = GetThemeColor("MutedColor", Color.FromArgb("#989C9F"));
+
+        var rows = new List<(Label Row, string PlainText, List<(int WordIndex, string Text)> Spans)>();
+        int searchFrom = 0;
+        foreach (var child in block.Children)
+        {
+            if (child is not Label row || row.Text is not { Length: > 0 } rowText)
+                continue;
+
+            int rowStart = lineText.IndexOf(rowText, searchFrom, StringComparison.Ordinal);
+            if (rowStart < 0)
+                continue; // unmappable row keeps the plain look
+            int rowEnd = rowStart + rowText.Length;
+            searchFrom = rowEnd;
+
+            var spans = new List<(int WordIndex, string Text)>();
+            for (int w = 0; w < words.Count; w++)
+            {
+                var (ws, wl) = wordRanges[w];
+                int overlapStart = Math.Max(ws, rowStart);
+                int overlapEnd = Math.Min(ws + wl, rowEnd);
+                if (overlapEnd <= overlapStart)
+                    continue;
+                spans.Add((w, lineText.Substring(overlapStart, overlapEnd - overlapStart)));
+            }
+            if (spans.Count > 0)
+                rows.Add((row, rowText, spans));
+        }
+
+        if (rows.Count == 0)
+            return;
+
+        _karaokeBlock = block;
+        _karaokeLyric = lyric;
+        _karaokeWords = words;
+        _karaokeRows = rows;
+        _activeWordIndex = -1;
+        _lastWordCursorPosMs = -1;
+
+        // First render at the CURRENT position (a line that activated mid-way
+        // starts with its already-sung words lit, not from word zero).
+        double posMs = ReadPlaybackPositionMs();
+        int wi = FindWordIndex(words, posMs);
+        _activeWordIndex = wi;
+        _lastWordCursorPosMs = posMs;
+        RenderKaraokeCursor(wi);
+    }
+
+    /// <summary>
+    /// Restores plain text on every mapped row and drops the state. ROUND 15:
+    /// the row's ORIGINAL text is restored from the cache (PlainText) - MAUI's
+    /// Label nulls Text while a FormattedText is assigned, so without the
+    /// restore every finished karaoke row stayed empty (zero height, "the
+    /// finished line gets deleted") and the list geometry shifted under the
+    /// centering math (the "not centered anymore" report).
+    /// </summary>
+    private void DetachKaraoke()
+    {
+        foreach (var (row, plainText, _) in _karaokeRows)
+        {
+            // Order matters: clear FormattedText FIRST, then re-assign Text -
+            // setting Text while FormattedText is still set would only null
+            // the FormattedText again (and re-null Text on the next pass).
+            row.FormattedText = null;
+            if (row.Text != plainText)
+                row.Text = plainText;
+        }
+        _karaokeRows = new();
+        _karaokeBlock = null;
+        _karaokeLyric = null;
+        _karaokeWords = null;
+        _activeWordIndex = -1;
+        _lastWordCursorPosMs = -1;
+    }
+
+    /// <summary>
+    /// The 60ms cursor tick. Reads the VM position directly (no events), and
+    /// touches the view ONLY when the active word index changed - a paused
+    /// track, a between-words tick, mini state or a non-word-synced line all
+    /// cost a handful of comparisons.
+    /// </summary>
+    private void OnWordCursorTick(object? sender, EventArgs e)
+    {
+        if (_karaokeWords == null || _karaokeBlock == null)
+            return;
+
+        if (BindingContext is not MainViewModel vm || !vm.WordSyncEnabled)
+        {
+            DetachKaraoke(); // feature turned off mid-line - restore plain text
+            return;
+        }
+
+        if (TimedLyricsScrollView.Height <= 0)
+            return; // hidden (mini pane) - nothing to animate
+
+        double posMs = ReadPlaybackPositionMs();
+        if (posMs == _lastWordCursorPosMs)
+            return; // paused or unchanged tick
+        _lastWordCursorPosMs = posMs;
+
+        int wi = FindWordIndex(_karaokeWords, posMs);
+        if (wi == _activeWordIndex)
+            return;
+        _activeWordIndex = wi;
+        RenderKaraokeCursor(wi);
+    }
+
+    /// <summary>Position in milliseconds from the VM (0 when unreadable).</summary>
+    private double ReadPlaybackPositionMs()
+    {
+        if (BindingContext is MainViewModel vm)
+            return Math.Max(0, vm.CurrentPositionSeconds) * 1000.0;
+        return 0;
+    }
+
+    /// <summary>Last word whose start is at or before posMs; -1 = all upcoming.</summary>
+    private static int FindWordIndex(List<LyricWord> words, double posMs)
+    {
+        int lo = 0, hi = words.Count - 1, idx = -1;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (words[mid].Start.TotalMilliseconds <= posMs)
+            {
+                idx = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+        return idx;
+    }
+
+    /// <summary>
+    /// Re-renders every mapped row's FormattedString with the cursor at
+    /// wordIndex: sung words bright, current word accent, upcoming muted.
+    /// A block is 1-3 rows of ~6-10 spans - rebuilt wholesale per cursor move
+    /// (a few times per second), far cheaper than any per-row bookkeeping.
+    /// </summary>
+    private void RenderKaraokeCursor(int wordIndex)
+    {
+        foreach (var (row, _, spans) in _karaokeRows)
+        {
+            var fs = new FormattedString();
+            foreach (var (wi, text) in spans)
+            {
+                Color c = wi == wordIndex ? _karaokeCurrent
+                    : wi < wordIndex ? _karaokeSung
+                    : _karaokeUpcoming;
+                fs.Spans.Add(new Span { Text = text, TextColor = c });
+            }
+            row.FormattedText = fs;
         }
     }
 

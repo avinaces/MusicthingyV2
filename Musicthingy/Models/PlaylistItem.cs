@@ -25,6 +25,14 @@ public partial class PlaylistItem : ObservableObject
     [ObservableProperty][JsonPropertyName("views")] public partial int Views { get; set; } = 0;
     [ObservableProperty][JsonPropertyName("duration")] public partial TimeSpan Duration { get; set; }
 
+    /// <summary>
+    /// ROUND 14 (word-synced lyrics): raw LRCLIB lyricsfile YAML captured by
+    /// Find Lyrics when the record carries word-level timings
+    /// (hasWordSync: true). Persisted with the library so a word-synced track
+    /// re-parses offline; empty when the source had no word timings.
+    /// </summary>
+    [ObservableProperty][JsonPropertyName("lyricsFile")] public partial string LyricsFile { get; set; } = string.Empty;
+
     [ObservableProperty][JsonIgnore] public partial bool IsHovered { get; set; }
     [ObservableProperty][JsonIgnore] public partial bool IsSelected { get; set; }
 

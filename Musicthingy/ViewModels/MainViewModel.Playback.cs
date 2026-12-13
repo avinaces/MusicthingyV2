@@ -68,6 +68,13 @@ public partial class MainViewModel
 
     private bool _pauseOnLoad = false;
 
+    // Auto-Play on Startup off (the default): RestorePlaybackState shows the
+    // saved track without loading its stream. _suppressPlaybackOnStartupRestore
+    // is set only around that restore; _restoredTrackNeedsLoad then makes the
+    // first Play press fetch and start the media (see Play()).
+    private bool _suppressPlaybackOnStartupRestore;
+    private bool _restoredTrackNeedsLoad;
+
     // Allows to auto-resume when volume goes back up.
     private bool _pausedByZeroVolume = false;
 
@@ -360,6 +367,16 @@ public partial class MainViewModel
     {
         _pausedByZeroVolume = false;
 
+        // The startup restore with Auto-Play off only presented the track -
+        // nothing was resolved or loaded. This first Play loads it (and
+        // ReloadMediaAsync seeks to the saved position).
+        if (_restoredTrackNeedsLoad && CurrentTrack != null)
+        {
+            _restoredTrackNeedsLoad = false;
+            _ = ReloadMediaAsync(CurrentTrack);
+            return;
+        }
+
         if (IsLoadingMedia)
         {
             _pauseOnLoad = false;
@@ -435,6 +452,17 @@ public partial class MainViewModel
     [RelayCommand]
     private void Seek()
     {
+        if (_restoredTrackNeedsLoad)
+        {
+            // Nothing is loaded yet (startup restore with Auto-Play off).
+            // Remember the scrub so the first Play starts there instead of
+            // the position saved on the previous session.
+            _initialRestorePosition = CurrentPositionSeconds;
+            _isDragging = false;
+            SyncActiveLyric(TimeSpan.FromSeconds(Math.Max(0, CurrentPositionSeconds)));
+            return;
+        }
+
         double startMs = (CurrentTrack?.StartTime ?? 0) * 1000.0;
         _playbackService.Seek((CurrentPositionSeconds * 1000.0) + startMs);
 
@@ -491,6 +519,11 @@ public partial class MainViewModel
         _lastTrackSkipped = null;
         _hasIncrementedViewForCurrentTrack = false; // Reset view tracker on track change
 
+        // Only the track restored at startup (Auto-Play on Startup off) may skip
+        // loading; any later selection loads and plays exactly like before.
+        bool restoreWithoutPlayback = _suppressPlaybackOnStartupRestore && newValue != null;
+        _restoredTrackNeedsLoad = restoreWithoutPlayback;
+
         // External (ACTION_VIEW) tracks are not part of any playlist and their
         // content:// grant dies with the task, so they must not overwrite the
         // saved "last played" restore target - otherwise the next cold start
@@ -539,7 +572,9 @@ public partial class MainViewModel
             return;
         }
 
-        ParseLyrics(newValue.Lyrics);
+        // ROUND 14: the track's persisted lyricsfile (word-synced timings)
+        // rides along; ParseLyrics decides between it and the .lrc text.
+        ParseLyrics(newValue.Lyrics, newValue.LyricsFile);
 
         if (newValue.Playlist != null && !PlaybackQueue.Contains(newValue))
         {
@@ -560,7 +595,32 @@ public partial class MainViewModel
 
         NotifyDiagnosticsChanged();
 
+        if (restoreWithoutPlayback)
+        {
+            PresentRestoredTrack(newValue);
+            return;
+        }
+
         _ = ReloadMediaAsync(newValue);
+    }
+
+    /// <summary>
+    /// Shows a restored track (metadata, cached duration, saved position)
+    /// without resolving or loading its stream. Used at startup when Auto-Play
+    /// on Startup is off - the first Play press loads the media.
+    /// </summary>
+    private void PresentRestoredTrack(PlaylistItem track)
+    {
+        IsPlaying = false;
+        IsLoadingMedia = false;
+
+        double restoredSeconds = Math.Max(0, _initialRestorePosition);
+        CurrentPosition = TimeSpan.FromSeconds(restoredSeconds);
+        CurrentPositionSeconds = restoredSeconds;
+
+        double cachedSeconds = track.Duration.TotalSeconds;
+        if (cachedSeconds > 0)
+            UpdateTrackDuration(cachedSeconds + (track.StartTime ?? 0), track);
     }
 
     /// <summary>

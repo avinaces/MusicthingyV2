@@ -18,6 +18,16 @@ public partial class MainViewModel
     [ObservableProperty] public partial bool HasTimedLyrics { get; set; }
     [ObservableProperty] public partial bool HasStaticLyrics { get; set; }
 
+    /// <summary>
+    /// ROUND 14 (word-synced lyrics): mirror of the WordSyncedLyrics setting.
+    /// The lyrics view reads this directly (BindingContext) in its karaoke
+    /// cursor; ParseLyrics uses it to decide between the lyricsfile branch
+    /// and the regular .lrc parse. Kept in sync with the setting by the
+    /// constructor's subscription - a settings toggle re-parses the current
+    /// track immediately.
+    /// </summary>
+    [ObservableProperty] public partial bool WordSyncEnabled { get; set; }
+
     // Source for the static lyrics label. Normally the track's raw lyrics, but
     // a file that failed the timed sanity checks is shown here with its LRC
     // tags stripped instead of as "[00:12.00] line" noise.
@@ -84,7 +94,7 @@ public partial class MainViewModel
     private CancellationTokenSource? _lyricsFetchCts;
     private int _lyricsFetchGeneration;
 
-    private void ParseLyrics(string? rawLyrics)
+    private void ParseLyrics(string? rawLyrics, string? lyricsFile = null)
     {
         ActiveTimedLyrics.Clear();
         // ROUND 13: the collection is being rebuilt - the cached active index
@@ -100,6 +110,45 @@ public partial class MainViewModel
         // file that fails the timed sanity checks is shown here WITHOUT its
         // "[mm:ss]" tags.
         StaticLyricsText = rawLyrics;
+
+        // ROUND 14 (word-synced lyrics): an LRCLIB lyricsfile with word-level
+        // timings is the AUTHORITATIVE source when the user enabled the
+        // feature - it carries per-word starts (and line ends) the .lrc text
+        // does not have, so it replaces the .lrc parse entirely for that
+        // track. Anything else (feature off, no file, no word timings, too
+        // few lines) falls through to the regular .lrc path unchanged.
+        if (WordSyncEnabled && !string.IsNullOrWhiteSpace(lyricsFile))
+        {
+            var doc = LyricsFileParser.Parse(lyricsFile);
+            if (doc is { HasWordSync: true } &&
+                doc.Lines.Count(l => !string.IsNullOrWhiteSpace(l.Text)) >= MinTimedLyricLines)
+            {
+                HasNoLyrics = false;
+                HasTimedLyrics = true;
+                // The static fallback shows the same text without timings.
+                StaticLyricsText = string.Join("\n", doc.Lines.Select(l => l.Text == " " ? "" : l.Text));
+
+                foreach (var line in doc.Lines)
+                {
+                    ActiveTimedLyrics.Add(new TimedLyric
+                    {
+                        Time = line.Start,
+                        // Blank section lines keep the " " anchor convention the
+                        // .lrc path uses (collapsed 0-height anchor rows).
+                        Text = line.Text.Length == 0 ? " " : line.Text,
+                        End = line.End,
+                        Words = line.Words.Count > 0
+                            ? line.Words.Select(w => new LyricWord { Text = w.Text, Start = w.Start }).ToList()
+                            : null,
+                    });
+                }
+
+                // Same start anchor as the .lrc path (see its comment below).
+                ActiveTimedLyrics.Insert(0, new TimedLyric { Time = TimeSpan.Zero, Text = string.Empty });
+                Debug.WriteLine($"[Lyrics] lyricsfile: {doc.Lines.Count} lines, word-synced ({lyricsFile.Length} chars)");
+                return;
+            }
+        }
 
         if (HasNoLyrics || rawLyrics == null) return;
 
@@ -612,7 +661,7 @@ public partial class MainViewModel
     /// </summary>
     public void RefreshLyricsView()
     {
-        ParseLyrics(CurrentTrack?.Lyrics);
+        ParseLyrics(CurrentTrack?.Lyrics, CurrentTrack?.LyricsFile);
 
         // A track may be paused mid-song; without this the highlight stays
         // blank until the next playback tick.
@@ -644,7 +693,7 @@ public partial class MainViewModel
         IsFetchingLyrics = true;
         try
         {
-            string? newLyrics = await LyricsClient.FetchLyricsAsync(
+            var fetched = await LyricsClient.FetchLyricsAsync(
                 targetTrack.Url ?? string.Empty,
                 targetTrack.Title ?? string.Empty,
                 // ExternalArtist, NOT PlaylistItem.Artist: that property falls
@@ -659,17 +708,23 @@ public partial class MainViewModel
             if (generation != _lyricsFetchGeneration)
                 return; // superseded while we were waiting - the new call owns the UI
 
+            string? newLyrics = fetched?.Lyrics;
+
             if (!string.IsNullOrEmpty(newLyrics))
             {
                 // Store on the track the search was started for, whatever is
                 // playing now - otherwise switching tracks mid-search persisted
                 // the old track's lyrics onto the new one.
                 targetTrack.Lyrics = newLyrics;
+                // ROUND 14: the raw lyricsfile rides along when the record was
+                // word-synced (null otherwise - never keep a stale file from a
+                // previous fetch once a newer one has no word timings).
+                targetTrack.LyricsFile = fetched?.LyricsFile ?? string.Empty;
                 RequestSaveLibrary();
 
                 if (ReferenceEquals(CurrentTrack, targetTrack))
                 {
-                    ParseLyrics(newLyrics);
+                    ParseLyrics(newLyrics, targetTrack.LyricsFile);
                     // The track may be paused mid-song: without this the
                     // highlight would stay blank until the next playback tick.
                     SyncActiveLyric(CurrentPosition);

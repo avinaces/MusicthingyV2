@@ -33,6 +33,17 @@ public partial class MobileMainPage : ContentPage
     {
         InitializeComponent();
         BindingContext = viewModel;
+
+#if DEBUG
+        // ROUND 14: debug-only perf HUD (FPS + main-thread latency + the
+        // redesign's hot-path counters). Mounted from code-behind INSIDE the
+        // compile-time guard: a XAML element cannot compile away with the
+        // #if DEBUG class, so the old XAML mount broke release builds - this
+        // is the fix the commented-out element upstream asked for. The class
+        // carries its own layout (top-right overlay, ZIndex 999).
+        var hudRoot = Content as Microsoft.Maui.Controls.Grid;
+        hudRoot?.Children.Add(new DebugPerfHud());
+#endif
         _viewModel = viewModel;
 
         Services.SheetManager.Host = GlobalSheetHost;

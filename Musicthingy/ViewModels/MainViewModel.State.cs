@@ -187,7 +187,16 @@ public partial class MainViewModel
                         i.StartTime == currentRef.StartTime &&
                         i.EndTime == currentRef.EndTime);
 
-                    if (track != null) CurrentTrack = track;
+                    if (track != null)
+                    {
+                        // Auto-Play on Startup is off (the default): show the
+                        // track + saved position, but let the first Play press
+                        // load the stream. OnCurrentTrackChanged consumes the
+                        // flag synchronously.
+                        _suppressPlaybackOnStartupRestore = !_settingsManager.AutoPlayOnStartup.Value;
+                        try { CurrentTrack = track; }
+                        finally { _suppressPlaybackOnStartupRestore = false; }
+                    }
                 }
             }
             catch { }
