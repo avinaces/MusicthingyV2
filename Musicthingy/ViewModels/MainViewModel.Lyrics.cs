@@ -128,6 +128,12 @@ public partial class MainViewModel
                 // The static fallback shows the same text without timings.
                 StaticLyricsText = string.Join("\n", doc.Lines.Select(l => l.Text == " " ? "" : l.Text));
 
+                // Same start anchor as the .lrc path (see its comment below).
+                // Added BEFORE the lines so the list is built in its final
+                // order - an Insert(0) afterwards would shift every view the
+                // BindableLayout just created.
+                ActiveTimedLyrics.Insert(0, new TimedLyric { Time = TimeSpan.Zero, Text = string.Empty });
+
                 foreach (var line in doc.Lines)
                 {
                     ActiveTimedLyrics.Add(new TimedLyric
@@ -143,8 +149,6 @@ public partial class MainViewModel
                     });
                 }
 
-                // Same start anchor as the .lrc path (see its comment below).
-                ActiveTimedLyrics.Insert(0, new TimedLyric { Time = TimeSpan.Zero, Text = string.Empty });
                 Debug.WriteLine($"[Lyrics] lyricsfile: {doc.Lines.Count} lines, word-synced ({lyricsFile.Length} chars)");
                 return;
             }
@@ -217,6 +221,16 @@ public partial class MainViewModel
             if (originalIndex > 0)
                 Debug.WriteLine($"[Lyrics] bilingual file: kept slot line {originalIndex} as the original");
 
+            // Always anchor the start so auto-follow has a target immediately
+            // after a track switch. Added BEFORE the lines so the list is built
+            // in final order (an Insert(0) afterwards shifts every view the
+            // BindableLayout just created). Inserted ONCE - the old code
+            // inserted it INSIDE the loop, stacking one empty 0s line PER lyric
+            // (N empty lines = several screens of blank above the first real
+            // line, and auto-follow centering invisible empty lines at the
+            // intro, which looked like the highlight was desynced).
+            ActiveTimedLyrics.Insert(0, new TimedLyric { Time = TimeSpan.Zero, Text = string.Empty });
+
             // Add them to the UI in chronological order
             foreach (var slot in slots.OrderBy(k => k.Key))
             {
@@ -226,14 +240,6 @@ public partial class MainViewModel
                     Text = ChooseSlotLine(slot.Value, trackScript, originalIndex),
                 });
             }
-
-            // Always anchor the start so auto-follow has a target immediately
-            // after a track switch. Inserted ONCE, AFTER the loop - the old code
-            // inserted it INSIDE the loop, stacking one empty 0s line PER lyric
-            // (N empty lines = several screens of blank above the first real
-            // line, and auto-follow centering invisible empty lines at the
-            // intro, which looked like the highlight was desynced).
-            ActiveTimedLyrics.Insert(0, new TimedLyric { Time = TimeSpan.Zero, Text = string.Empty });
         }
         else
         {
@@ -626,6 +632,21 @@ public partial class MainViewModel
         }
         // idx = last line whose Time < posMs+300 == the last line the old
         // loop would have marked active.
+        //
+        // Word-synced exception: the pre-roll exists so a line lights up just
+        // before it is sung, but for a word-synced line it does the opposite -
+        // the line (and with it the karaoke cursor) is detached 300ms BEFORE
+        // the next line's timestamp, cutting off its final words before they
+        // are due. Keep the word-synced line until its successor actually
+        // starts (or until it is seeked away from).
+        if (_activeLyricIndex >= 0 && _activeLyricIndex < list.Count &&
+            idx > _activeLyricIndex &&
+            list[_activeLyricIndex].Words is { Count: > 0 } &&
+            list[idx].Time.TotalMilliseconds > posMs)
+        {
+            idx = _activeLyricIndex;
+        }
+
         TimedLyric? active = idx >= 0 ? list[idx] : null;
 
         // Common case on a 16Hz tick: nothing changed since the last tick -

@@ -17,9 +17,23 @@ public class AutoMarqueeLabel : ContentView
     private double _lastWidth;
     private double _lastHeight;
 
-    // ROUND 13: restart no-op guard + measure cache state (see Restart()).
+    // Width the labels were last framed at. The restart no-op guard keys on
+    // THIS (not on _lastWidth, which OnSizeAllocated overwrites before calling
+    // Restart) so a real width change always re-frames. Height is deliberately
+    // not part of the guard: the label frames are sized from the MEASURED text
+    // height, so a height-only change (pane resize animation) is a no-op and
+    // must not keep aborting/restarting the marquee.
+    private double _appliedWidth = -1;
+
+    // Restart no-op guard + measured text width cache (see Restart()). The
+    // cache key MUST carry the font: the pane renders the same track title at
+    // 21dp (full player) and 16dp (compact header / carousel clones), so a
+    // text-only key returned one font's width for every other font. The stale
+    // width clipped the title and gave the marquee a wrong end point (the
+    // "title cut off randomly / scrolling stops at the wrong spot" reports).
     private string? _lastRestartText;
-    private static readonly Dictionary<string, double> _measuredCache = new();
+    private static readonly Dictionary<(string Text, double FontSize, FontAttributes Attributes), Size> _measuredCache = new();
+    private const int MeasuredCacheLimit = 256;
 
     private const double ScrollSpeed = 35.0;
     private const double GapWidth = 60.0;
@@ -98,9 +112,44 @@ public class AutoMarqueeLabel : ContentView
         // Use Loaded/Unloaded to save battery when the user navigates away
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+
+        // A hidden label (carousel neighbor page, collapsed header) has no
+        // business running a 16ms animation, and a shown one must restart:
+        // hiding aborted its animation. IsVisible toggles exactly at the swipe
+        // boundary, so this is where the marquee's lifetime belongs.
+        PropertyChanged += OnSelfPropertyChanged;
     }
 
-    private void OnLoaded(object? sender, EventArgs e) => Restart();
+    private void OnSelfPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != IsVisibleProperty.PropertyName)
+            return;
+
+        if (IsVisible)
+        {
+            _lastRestartText = null; // the abort below killed the animation
+            Restart();
+        }
+        else
+        {
+            this.AbortAnimation("Marquee");
+        }
+    }
+
+    private void OnLoaded(object? sender, EventArgs e)
+    {
+        // A label that was detached (page tree rebuild, hidden carousel page)
+        // had its animation aborted; without dropping the no-op state the
+        // restart would be skipped and the title would stay parked at
+        // whatever translation it died with.
+        _lastRestartText = null;
+        _appliedWidth = -1;
+
+        // Hidden at attach time (carousel neighbor page): stay parked until
+        // IsVisible restarts it (OnSelfPropertyChanged).
+        if (IsVisible)
+            Restart();
+    }
 
     private void OnUnloaded(object? sender, EventArgs e) => this.AbortAnimation("Marquee");
 
@@ -115,7 +164,12 @@ public class AutoMarqueeLabel : ContentView
         _lastWidth = width;
         _lastHeight = height;
 
-        Restart();
+        // Pass the allocated width explicitly: Width can still hold the
+        // PREVIOUS arrangement while this callback runs, and Restart compares
+        // the measured text width against it to decide whether the title fits.
+        // A stale width made a long title look like it fit (clipped, no
+        // marquee) or made a short one scroll forever.
+        Restart(width);
     }
 
     private Label CreateLabel()
@@ -140,14 +194,16 @@ public class AutoMarqueeLabel : ContentView
         _label2.FontAttributes = FontAttributes;
     }
 
-    private void Restart()
+    private void Restart() => Restart(Width);
+
+    private void Restart(double width)
     {
         this.AbortAnimation("Marquee");
 
         var text = Text ?? string.Empty;
 
         // ROUND 13: skip the whole restart when neither the text nor the
-        // control geometry changed since the last one. This control lives in
+        // control width changed since the last one. This control lives in
         // clusters (the pane instantiates 4-8 of them: compact header, full
         // header, and BOTH carousel neighbor pages), and each queue change
         // fires Restart on all of them at once; each Restart re-assigns
@@ -155,7 +211,7 @@ public class AutoMarqueeLabel : ContentView
         // and runs a fresh Measure. The text-equality check makes the common
         // case - same track, noise-triggered restart - a no-op.
         if (text == _lastRestartText &&
-            Math.Abs(_lastWidth - Width) < 0.5 &&
+            Math.Abs(_appliedWidth - width) < 0.5 &&
             _label1.TextColor == TextColor &&
             Math.Abs(_label1.FontSize - FontSize) < 0.01 &&
             _label1.FontAttributes == FontAttributes)
@@ -163,15 +219,19 @@ public class AutoMarqueeLabel : ContentView
             return;
         }
         _lastRestartText = text;
+        _appliedWidth = width;
 
         ApplyStyles();
 
         _label1.Text = text;
         _label2.Text = text;
 
-        if (string.IsNullOrWhiteSpace(text) || Width <= 0)
+        // AbsoluteLayout: -1 means "auto size to content". A zero/NaN frame
+        // clips the text before the first layout pass has allocated us.
+        if (string.IsNullOrWhiteSpace(text) || width <= 0)
         {
             _label2.IsVisible = false;
+            _canvas.TranslationX = 0;
             return;
         }
 
@@ -179,27 +239,46 @@ public class AutoMarqueeLabel : ContentView
         // is a full native text-layout pass; with 4-8 labels per pane and a
         // restart on every queue/current-track change that is up to 8 native
         // measures per track switch - and on a debug build the Measure calls
-        // themselves are also un-cached. The cache is per (text, font) which
-        // is all the measurement depends on; it survives size changes
-        // (unlimited width means the available width never affected it) and
-        // is dropped only when the font changes.
-        string cacheKey = text;
-        if (_measuredCache.TryGetValue(cacheKey, out double cachedWidth))
+        // themselves are also un-cached. The key is (text, font) which is all
+        // the measurement depends on; it survives size changes (unlimited
+        // width means the available width never affected it) and is bounded
+        // because track titles stream forever.
+        Size measured;
+        var cacheKey = (text, FontSize, FontAttributes);
+        if (_measuredCache.TryGetValue(cacheKey, out Size cached))
         {
-            _textWidth = cachedWidth;
+            measured = cached;
         }
         else
         {
-            var measure = _label1.Measure(double.PositiveInfinity, double.PositiveInfinity);
-            _textWidth = measure.Width;
-            _measuredCache[cacheKey] = _textWidth;
+            measured = _label1.Measure(double.PositiveInfinity, double.PositiveInfinity);
+
+            // Only cache a REAL native measurement: before the handler exists
+            // Measure returns a rough fallback, and caching it made that
+            // title permanently wrong in every other label instance.
+            if (_label1.Handler != null && measured.Width > 0 && measured.Height > 0)
+            {
+                if (_measuredCache.Count >= MeasuredCacheLimit)
+                    _measuredCache.Clear();
+                _measuredCache[cacheKey] = measured;
+            }
         }
+        _textWidth = measured.Width;
+
+        // The row height comes from the MEASURED text, never from this
+        // control's allocated Height: AbsoluteLayout treats an explicit child
+        // height as final, so a single transiently-large pass (animation,
+        // pane transition) would ratchet the label - and with it the header
+        // row - to that height for the rest of the process. That is what
+        // pushed the title/icon down onto the tags and slider.
+        double lineHeight = measured.Height > 0 ? Math.Ceiling(measured.Height) : -1;
 
         // Text fits, disable marquee completely
-        if (_textWidth <= Width)
+        if (_textWidth <= width)
         {
             _label2.IsVisible = false;
-            AbsoluteLayout.SetLayoutBounds(_label1, new Rect(0, 0, _textWidth, Height));
+            _cycleWidth = 0;
+            AbsoluteLayout.SetLayoutBounds(_label1, new Rect(0, 0, _textWidth, lineHeight));
             _canvas.TranslationX = 0;
             return;
         }
@@ -207,18 +286,18 @@ public class AutoMarqueeLabel : ContentView
         _label2.IsVisible = true;
         _cycleWidth = _textWidth + GapWidth;
 
-        AbsoluteLayout.SetLayoutBounds(_label1, new Rect(0, 0, _textWidth, Height));
-        AbsoluteLayout.SetLayoutBounds(_label2, new Rect(_cycleWidth, 0, _textWidth, Height));
+        AbsoluteLayout.SetLayoutBounds(_label1, new Rect(0, 0, _textWidth, lineHeight));
+        AbsoluteLayout.SetLayoutBounds(_label2, new Rect(_cycleWidth, 0, _textWidth, lineHeight));
 
         _canvas.TranslationX = 0;
 
-        StartAnimation();
+        StartAnimation(width);
     }
 
-    private void StartAnimation()
+    private void StartAnimation(double width)
     {
-        double distance1 = _textWidth - Width;
-        double distance2 = Width + GapWidth;
+        double distance1 = _textWidth - width;
+        double distance2 = width + GapWidth;
 
         double duration1 = (distance1 / ScrollSpeed) * 1000.0;
         double duration2 = (distance2 / ScrollSpeed) * 1000.0;

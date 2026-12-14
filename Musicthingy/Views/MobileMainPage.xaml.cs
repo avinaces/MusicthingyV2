@@ -29,6 +29,14 @@ public partial class MobileMainPage : ContentPage
     private readonly SearchHostViewModel _sidebarSearchHost;
     private readonly MainViewModel _viewModel;
 
+    // The page is registered AddTransient: Android can rebuild the page tree
+    // around the live singleton playback service. A subscription left on the
+    // dead tree keeps it alive AND keeps running its handlers on every
+    // playback tick (the "gets slower and slower until force stop" report),
+    // so the ViewModel and messenger hooks are released on Unloaded.
+    private bool _viewModelHooked;
+    private bool _scrollToTrackHooked;
+
     public MobileMainPage(MainViewModel viewModel, SearchService searchService)
     {
         InitializeComponent();
@@ -45,6 +53,10 @@ public partial class MobileMainPage : ContentPage
         hudRoot?.Children.Add(new DebugPerfHud());
 #endif
         _viewModel = viewModel;
+
+        Loaded += OnPageLoaded;
+        Unloaded += OnPageUnloaded;
+        SubscribeViewModel();
 
         Services.SheetManager.Host = GlobalSheetHost;
 
@@ -76,7 +88,6 @@ public partial class MobileMainPage : ContentPage
         MainSearchBar.SearchFocused += OnMainSearchFocused;
         SidebarSearchBar.SearchFocused += OnSidebarSearchFocused;
 
-        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         UpdateSearchPlaceholders();
 
         // Start the drawer one width to the left; the XAML -5000 sentinel is
@@ -91,6 +102,47 @@ public partial class MobileMainPage : ContentPage
                 SidebarGrid.TranslationX = -SidebarWidth;
         };
         UpdateSearchHeights();
+    }
+
+    private void OnPageLoaded(object? sender, EventArgs e)
+    {
+        SubscribeViewModel();
+        RegisterScrollToTrack();
+    }
+
+    private void OnPageUnloaded(object? sender, EventArgs e)
+    {
+        UnsubscribeViewModel();
+
+        // The handler below closes over this page, so WeakReferenceMessenger's
+        // weak recipient is not enough to let the tree go - unregister it.
+        if (_scrollToTrackHooked)
+        {
+            WeakReferenceMessenger.Default.Unregister<ScrollToTrackMessage>(this);
+            _scrollToTrackHooked = false;
+        }
+    }
+
+    private void SubscribeViewModel()
+    {
+        if (_viewModelHooked) return;
+        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _viewModelHooked = true;
+    }
+
+    private void UnsubscribeViewModel()
+    {
+        if (!_viewModelHooked) return;
+        _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        _viewModelHooked = false;
+    }
+
+    private void RegisterScrollToTrack()
+    {
+        // Loaded can fire again without an intervening Unloaded; the messenger
+        // throws on a duplicate registration, so track the state explicitly.
+        if (_scrollToTrackHooked) return;
+        _scrollToTrackHooked = true;
 
         WeakReferenceMessenger.Default.Register<ScrollToTrackMessage>(this, (r, m) =>
         {

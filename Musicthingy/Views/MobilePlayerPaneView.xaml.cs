@@ -29,7 +29,8 @@ public partial class MobilePlayerPaneView : ContentView
     // ROUND 13: rest-state guard for UpdateLayoutForHeight (see the comment
     // inside). Invalidated by ApplyMediaMode's mode flip and by
     // RebuildForRotation (geometry changed under the pane).
-    private bool _layoutForHeightValid;
+    private bool _layoutForHeightValid;   // ROUND 13: rest-guard for UpdateLayoutForHeight
+    private bool _messengerHooked;        // messenger registrations are tied to Loaded/Unloaded
     private double _layoutForHeightLastH;
     private bool _layoutForHeightLastLyrics;
     private double _layoutForHeightLastFull;
@@ -187,7 +188,7 @@ public partial class MobilePlayerPaneView : ContentView
             }
             else
             {
-                double h = PlayerRoot.Height > 0 ? PlayerRoot.Height : PlayerRoot.HeightRequest;
+                double h = CurrentPaneHeight;
                 UpdateSafeAreaPadding(h,
                     FullScreenHeight > MediumHeight
                         ? Math.Clamp((h - MediumHeight) / (FullScreenHeight - MediumHeight), 0, 1)
@@ -202,8 +203,7 @@ public partial class MobilePlayerPaneView : ContentView
         // animation frame - and the open/close transition only fades/scales it.
         MediaSlot.SizeChanged += (_, __) => UpdateArtworkSize(GetFullScreenSlotHeight());
         this.SizeChanged += (_, __) => UpdateArtworkSize(GetFullScreenSlotHeight());
-        ExpandedControls.SizeChanged += (_, __) => UpdateLayoutForHeight(
-            PlayerRoot.Height > 0 ? PlayerRoot.Height : PlayerRoot.HeightRequest);
+        ExpandedControls.SizeChanged += (_, __) => UpdateLayoutForHeight(CurrentPaneHeight);
 
         // Bottom progress bar: keep the fill width in sync with playback.
         // Re-measure when the bar gets its real width, and re-hook whenever a
@@ -217,23 +217,6 @@ public partial class MobilePlayerPaneView : ContentView
         this.BindingContextChanged += (_, __) => HookSwipeVm();
         HookSwipeVm(); // no-op if BindingContext is not assigned yet
 
-        WeakReferenceMessenger.Default.Register<ActiveLyricChangedMessage>(this, (r, m) =>
-        {
-            if (_isAnimating || _currentGesture != GestureIntent.None)
-                return;
-
-            MainThread.BeginInvokeOnMainThread(() =>
-            {
-                if (_targetState == PlayerState.FullScreen && _isLyricsMode && m.Lyric != null)
-                {
-                    // allowResume: this call IS a lyric switch, so paused
-                    // lyric-following may resume (LyricsView still checks its
-                    // own idle/middle-zone rules)
-                    LyricsZone.ScrollToLyric(m.Lyric, animate: true, allowResume: true);
-                }
-            });
-        });
-
         // ROUND 12: a pan that was mid-drag when the app was swiped away
         // never gets Completed/Canceled (the native view died with the
         // activity) - _currentGesture, a mid-drag TranslationY and an
@@ -242,30 +225,11 @@ public partial class MobilePlayerPaneView : ContentView
         // fights (title drifting, pane stuck mid-drag). Reset everything
         // gesture-owned when the app comes back. WeakReferenceMessenger
         // delivers this only to the live pane instance.
-        WeakReferenceMessenger.Default.Register<AppResumedMessage>(this, (r, m) =>
-        {
-            MainThread.BeginInvokeOnMainThread(() =>
-            {
-                _currentGesture = GestureIntent.None;
-                ResetSwipeGeometry();
-                PlayerRoot.TranslationY = 0;
-
-                // The 700ms _isAnimating watchdog (PrepareVisibilityForAnimation)
-                // already recovers a stuck animation flag on its own; a resume
-                // may also legitimately want the pane at its target state, so
-                // re-assert the resting geometry for the current target state
-                // instead of trusting whatever the interrupted frame left.
-                double h = _targetState switch
-                {
-                    PlayerState.FullScreen => FullScreenHeight,
-                    PlayerState.Medium => MediumHeight,
-                    _ => MiniHeight
-                };
-                PlayerRoot.HeightRequest = h;
-                UpdateLayoutForHeight(h);
-                FinalizeVisibilityForState();
-            });
-        });
+        //
+        // The registrations live in RegisterMessengerHandlers() and are moved
+        // to Loaded/Unloaded below: the handlers close over `this`, which
+        // defeats the messenger's weak recipient reference and would keep a
+        // dead page tree alive (and reacting) after an activity recreation.
 
         // ROUND 12: this pane subscribes to SINGLETON-scope sources (the
         // MainViewModel and its persistent PlaybackQueue - see
@@ -288,12 +252,91 @@ public partial class MobilePlayerPaneView : ContentView
         // Re-attach to the singleton sources after a re-attach. The hooks
         // are idempotent per source (ReferenceEquals guards) but a
         // previous Unloaded unhooked them, so re-running them re-subscribes.
+        RegisterMessengerHandlers();
         HookBottomProgressVm();
         HookSwipeVm();
+
+        // Re-assert the resting geometry. The guard is invalidated first:
+        // a re-attached tree can carry stale header transforms from the old
+        // window while the height/mode numbers happen to match.
+        _layoutForHeightValid = false;
+
+        // A carousel settle that was in flight when this tree detached never
+        // completed, leaving the header half-swiped (title/artwork visibly
+        // shifted). Rebuild the resting carousel state for the current width.
+        ResetSwipeGeometry();
+
+        UpdateLayoutForHeight(CurrentPaneHeight);
+        FinalizeVisibilityForState();
+    }
+
+    /// <summary>
+    /// The pane owns these registrations; the handlers capture `this`, so a
+    /// WeakReferenceMessenger registration alone (weak recipient) would NOT
+    /// release the pane. Register on Loaded, unregister on Unloaded.
+    /// </summary>
+    private void RegisterMessengerHandlers()
+    {
+        // Loaded can fire again without an intervening Unloaded (re-parenting,
+        // navigation); WeakReferenceMessenger throws on a duplicate
+        // registration, so the state is explicit.
+        if (_messengerHooked)
+            return;
+        _messengerHooked = true;
+
+        WeakReferenceMessenger.Default.Register<ActiveLyricChangedMessage>(this, (r, m) =>
+        {
+            if (_isAnimating || _currentGesture != GestureIntent.None)
+                return;
+
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                if (_targetState == PlayerState.FullScreen && _isLyricsMode && m.Lyric != null)
+                {
+                    // allowResume: this call IS a lyric switch, so paused
+                    // lyric-following may resume (LyricsView still checks its
+                    // own idle/middle-zone rules)
+                    LyricsZone.ScrollToLyric(m.Lyric, animate: true, allowResume: true);
+                }
+            });
+        });
+
+        WeakReferenceMessenger.Default.Register<AppResumedMessage>(this, (r, m) =>
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                _currentGesture = GestureIntent.None;
+                ResetSwipeGeometry();
+                PlayerRoot.TranslationY = 0;
+
+                // The 700ms _isAnimating watchdog (PrepareVisibilityForAnimation)
+                // already recovers a stuck animation flag on its own; a resume
+                // may also legitimately want the pane at its target state, so
+                // re-assert the resting geometry for the current target state
+                // instead of trusting whatever the interrupted frame left.
+                double h = _targetState switch
+                {
+                    PlayerState.FullScreen => FullScreenHeight,
+                    PlayerState.Medium => MediumHeight,
+                    _ => MiniHeight
+                };
+                _layoutForHeightValid = false;
+                PlayerRoot.HeightRequest = h;
+                UpdateLayoutForHeight(h);
+                FinalizeVisibilityForState();
+            });
+        });
     }
 
     private void OnPaneUnloaded(object? sender, EventArgs e)
     {
+        if (_messengerHooked)
+        {
+            WeakReferenceMessenger.Default.Unregister<ActiveLyricChangedMessage>(this);
+            WeakReferenceMessenger.Default.Unregister<AppResumedMessage>(this);
+            _messengerHooked = false;
+        }
+
         // Drop every subscription this pane holds on singleton sources so
         // the transient page tree can actually be collected when the
         // activity is recreated. Per-tick handlers on a dead tree are the
@@ -318,6 +361,17 @@ public partial class MobilePlayerPaneView : ContentView
         this.AbortAnimation("PlayerResize");
         PlayerRoot.AbortAnimation("TranslateTo");
     }
+
+    /// <summary>
+    /// Authoritative pane height: the value the pane itself wrote to
+    /// HeightRequest. PlayerRoot.Height lags it by a measure pass (and after an
+    /// interrupted animation can hold a completely stale value); computing the
+    /// header transforms from it pushed the title and thumbnail to the Medium
+    /// layout while the pane rested at Mini - the "title/icon randomly in the
+    /// wrong place until relaunch" report.
+    /// </summary>
+    private double CurrentPaneHeight =>
+        PlayerRoot.HeightRequest > 0 ? PlayerRoot.HeightRequest : PlayerRoot.Height;
 
     private double FullScreenHeight
     {
@@ -429,7 +483,7 @@ public partial class MobilePlayerPaneView : ContentView
                 // this, a still-running "PlayerResize" Commit and the pan both
                 // write PlayerRoot.HeightRequest every frame and visibly fight.
                 this.AbortAnimation("PlayerResize");
-                _startPanHeight = PlayerRoot.Height > 0 ? PlayerRoot.Height : PlayerRoot.HeightRequest;
+                _startPanHeight = CurrentPaneHeight;
                 _currentGesture = GestureIntent.None;
 
                 _velocityTracker.Start();
@@ -523,7 +577,7 @@ public partial class MobilePlayerPaneView : ContentView
                 else
                 {
                     // Pass the total distance the height was altered to verify it was a real drag
-                    SnapToBestState(_velocityTracker.VelocityY, Math.Abs(PlayerRoot.Height - _startPanHeight));
+                    SnapToBestState(_velocityTracker.VelocityY, Math.Abs(CurrentPaneHeight - _startPanHeight));
                 }
 
                 _currentGesture = GestureIntent.None;
@@ -533,7 +587,7 @@ public partial class MobilePlayerPaneView : ContentView
 
     private void SnapToBestState(double velocityY = 0, double totalMoved = 0)
     {
-        double currentHeight = PlayerRoot.Height;
+        double currentHeight = CurrentPaneHeight;
 
         // A flick requires a deliberate speed AND at least 40 pixels of movement
         bool isFlick = Math.Abs(velocityY) > 1.0 && totalMoved > 40;
@@ -575,7 +629,7 @@ public partial class MobilePlayerPaneView : ContentView
         };
 
         uint duration = 250;
-        double distance = Math.Abs(targetHeight - PlayerRoot.Height);
+        double distance = Math.Abs(targetHeight - CurrentPaneHeight);
 
         if (Math.Abs(velocityY) > 0.1)
         {
@@ -588,7 +642,7 @@ public partial class MobilePlayerPaneView : ContentView
                 PlayerRoot.HeightRequest = h;
                 UpdateLayoutForHeight(h);
             },
-            start: PlayerRoot.Height,
+            start: CurrentPaneHeight,
             end: targetHeight,
             easing: Easing.CubicOut);
 
@@ -971,8 +1025,9 @@ public partial class MobilePlayerPaneView : ContentView
         if (!_isLyricsMode)
             return;
 
-        // Let the newly visible lyrics view lay out before centering it.
-        await Task.Delay(32);
+        // No settle delay needed: the centering request waits for the lyric
+        // view's real laid-out geometry on its own (see LyricsView.RequestCenter)
+        // instead of scrolling against an estimate and snapping later.
         LyricsZone.ScrollToActiveLyric(animate: false);
     }
 
@@ -1019,8 +1074,7 @@ public partial class MobilePlayerPaneView : ContentView
         // Re-evaluate the header + slot for the mode switch at the pane's
         // current height (compact header stays in lyrics mode; Now Playing
         // header only shows in artwork mode).
-        double h = PlayerRoot.Height > 0 ? PlayerRoot.Height : PlayerRoot.HeightRequest;
-        UpdateLayoutForHeight(h);
+        UpdateLayoutForHeight(CurrentPaneHeight);
         FinalizeVisibilityForState();
     }
 
@@ -1438,6 +1492,23 @@ public partial class MobilePlayerPaneView : ContentView
 
         double remaining = Math.Abs((commit ? pageWidth : 0) - moved);
         uint duration = (uint)Math.Clamp(remaining / Math.Max(0.2, Math.Abs(vx)), 100, 250);
+
+        // Watchdog: a TranslateToAsync whose view is detached mid-animation
+        // (activity recreated, pane closed under it) never completes, so the
+        // ContinueWith below never runs. _swipeSettling then stayed true for
+        // the rest of the process - every later track swipe was ignored and
+        // the header could stay parked at a partial offset, which looked like
+        // a randomly misplaced title until the app was relaunched. The token
+        // check means a normal settle (which already cleared the flag) is
+        // unaffected.
+        Dispatcher.DispatchDelayed(TimeSpan.FromMilliseconds(duration + 400), () =>
+        {
+            if (token != _swipeToken || !_swipeSettling)
+                return;
+
+            _swipeToken++;
+            ResetSwipeGeometry();
+        });
 
         var currentAnim = HeaderContentGrid.TranslateToAsync(currentTargetX, 0, duration, Easing.CubicOut);
         var neighborAnim = neighbor.TranslateToAsync(neighborTargetX, 0, duration, Easing.CubicOut);

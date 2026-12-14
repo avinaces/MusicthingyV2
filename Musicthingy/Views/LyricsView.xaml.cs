@@ -23,13 +23,11 @@ namespace Musicthingy.Views;
 /// - Centering targets the middle of the VISIBLE viewport (the middle of the
 ///   view, not of the screen). Half-viewport spacers above the first / below
 ///   the last line let EVERY line - including the first and last - be
-///   centered; the bottom spacer additionally carries the hidden bottom strip
-///   (Android nav-bar area) so the VISIBLE blank below the last line matches
-///   the one above the first. The empty 0s anchor line collapses to zero
-///   height (XAML DataTrigger) so it never adds phantom blank at the top.
-///   The expanded pane zone is sized to fit the screen; ComputeHiddenBottom()
-///   subtracts the Android navigation-bar area (edge-to-edge) - see
-///   LyricsPlatformInsets.
+///   centered. The view is clipped to the pane's fixed-height media slot, so
+///   its own laid-out height IS the visible strip; no hidden strip, control
+///   row or nav-bar area is subtracted from it. The empty 0s anchor line
+///   collapses to zero height (XAML DataTrigger) so it never adds phantom
+///   blank at the top.
 /// - Depth effect is anchored on the HIGHLIGHTED line: the same illumination
 ///   falloff (quadratic, inverse-square-like) in BOTH modes - the highlighted
 ///   line lights up the surrounding rows and reaches its minimum at the SIXTH
@@ -72,10 +70,18 @@ public partial class LyricsView : ContentView
     private const double AutoFollowResumeDelaySeconds = 1.5;
     private const double AutoFollowResumeForcedSeconds = 4.0; // idle after which following resumes from ANY position
     private const double MiddleZoneRatio = 0.25;   // "general area of the middle" = middle 50% of the viewport
-    private const double FeedbackToleranceDp = 8;  // measured centering error below this is left alone
+
+    // A post-scroll correction smaller than this is sub-pixel noise (the native
+    // measurement has that much slack between text layout and glyph advances).
+    private const double CenterVerifyToleranceDp = 1.5;
 
     private bool _isFollowing = true;
     private DateTime _lastUserScrollAt = DateTime.MinValue;
+
+    // Monotonic id of the most recent programmatic scroll. A scroll that
+    // finishes and finds a newer token knows its geometry is already stale
+    // (the active line moved, the pane resized) and skips its correction.
+    private int _scrollToken;
 
     // Programmatic scrolls are guarded by a TIME WINDOW, not a counter. On
     // Android an animated ScrollToAsync that gets superseded/interrupted can
@@ -86,16 +92,22 @@ public partial class LyricsView : ContentView
     private DateTime _suppressUserScrollUntil = DateTime.MinValue;
     private INotifyCollectionChanged? _hookedCollection;
 
-    // Measured centering residual (dp), learned from the active line's REAL
-    // on-screen position (native view coordinates) and pre-applied to every
-    // centering target. Absorbs any constant geometry error (hidden-strip
-    // estimate, nav inset, native text layout) without modeling it.
-    private double _centerBiasDp;
+    // Deferred centering request. When the active line's labels have not been
+    // laid out yet (the common case right after a track change / row split),
+    // scrolling to an ESTIMATED position and correcting afterwards was the
+    // visible "opens off-centre and snaps itself right a moment later" bug.
+    // Instead the request waits for real geometry and scrolls exactly once.
+    private TimedLyric? _pendingCenterLyric;
+    private bool _pendingCenterAnimate = true;
+    private bool _pendingCenterAllowResume;
+    private bool _pendingCenterTimerRunning;
+    private int _pendingCenterAttempts;
+    private double _pendingCenterLastHeight = -1;
+    private int _pendingCenterStableTicks;
 
-    // Height at which _centerBiasDp was (re)learned. The residual differs per
-    // geometry (Medium vs Full screen), so the bias is dropped on size changes
-    // - keeping it made the whole list sit visibly too low/high ("offset").
-    private double _lastBiasHeight;
+    // Last height the lyrics viewport was centred for. Retained only to avoid
+    // re-centering on every sub-pixel size notification of the pane animation.
+    private double _lastGeometryHeight = -1;
 
     // Last color/opacity applied to each row label - styling re-runs whenever
     // the active line or the follow state changes, so redundant native
@@ -132,9 +144,8 @@ public partial class LyricsView : ContentView
     // fallback to the preserved Text that does not exist, so every finished
     // karaoke line rendered EMPTY and collapsed to zero height (the "line gets
     // deleted" report). The cached string is the only way back to plain text.
-    private List<(Label Row, string PlainText, List<(int WordIndex, string Text)> Spans)> _karaokeRows = new();
+    private List<(Label Row, string PlainText, List<(int WordIndex, Span Span)> Spans)> _karaokeRows = new();
     private int _activeWordIndex = -1;
-    private double _lastWordCursorPosMs = -1;
     private Color _karaokeSung = Colors.White;
     private Color _karaokeCurrent = Colors.White;
     private Color _karaokeUpcoming = Colors.Gray;
@@ -151,6 +162,7 @@ public partial class LyricsView : ContentView
     // changes so a retry budget exhausted while hidden is restored.
     private int _splitRetriesLeft = 20;
     private bool _splitRetryQueued;
+    private double _lastSplitWidth = -1;
 
     // Coalesces styling after collection changes. The ViewModel rebuilds the
     // lyric list with Clear + N Add events; restyling on EVERY event re-styled
@@ -219,17 +231,24 @@ public partial class LyricsView : ContentView
         EnsureItemsHooked();
         ScheduleDistanceStyles(clearCache: false);
 
-        // ROUND 14: start the karaoke cursor timer. It is always-on while the
-        // view is loaded; every tick early-exits unless word-sync is active
-        // for the current line, so a line-synced library pays nothing but a
-        // 60ms no-op.
+        // ROUND 14 (revised): the karaoke cursor timer is created here but
+        // RUNS ONLY while a word-synced line is actually attached. The old
+        // always-on 60ms timer kept ticking through every line-synced track
+        // and every "no lyrics" state - idle main-thread wakeups for the whole
+        // session (part of the "gets laggy over time, even with no lyrics"
+        // report). AttachKaraoke starts it, DetachKaraoke stops it.
         if (_wordCursorTimer == null)
         {
             _wordCursorTimer = Dispatcher.CreateTimer();
-            _wordCursorTimer.Interval = TimeSpan.FromMilliseconds(60);
+            // One display frame: with the position interpolated between the
+            // player's reports (see GetInterpolatedPositionSeconds) a 16ms
+            // cursor resolves word changes to within a frame of the file
+            // millisecond they are stamped with. The tick is a binary search
+            // plus a comparison unless the active word actually changed, and
+            // it only runs while a word-synced line is attached.
+            _wordCursorTimer.Interval = TimeSpan.FromMilliseconds(16);
             _wordCursorTimer.Tick += OnWordCursorTick;
         }
-        _wordCursorTimer.Start();
     }
 
     private void OnLyricsUnloaded(object? sender, EventArgs e)
@@ -241,6 +260,10 @@ public partial class LyricsView : ContentView
         // ROUND 14: stop the karaoke cursor and detach (restores plain text).
         _wordCursorTimer?.Stop();
         DetachKaraoke();
+
+        // A deferred centering request belongs to this (detached) tree.
+        _pendingCenterLyric = null;
+        _pendingStartScroll = false;
 
         // A re-attached view re-learns everything from the live collection;
         // drop the geometry-learned residual so it cannot leak across trees.
@@ -261,23 +284,8 @@ public partial class LyricsView : ContentView
     {
         if (lyric == null || !lyric.IsActive)
             return;
-        if (TimedLyricsScrollView.Height <= 0 || TimedLyricsScrollView.ContentSize.Height <= 0)
-            return;
 
-        int index = 0;
-        VerticalStackLayout? targetBlock = null;
-        var children = LyricsItemsHost.Children;
-        for (int i = 0; i < children.Count; i++)
-        {
-            if (children[i] is VerticalStackLayout block && ReferenceEquals(block.BindingContext, lyric))
-            {
-                targetBlock = block;
-                index = i;
-                break;
-            }
-        }
-
-        if (targetBlock == null)
+        if (!TryFindBlock(lyric, out VerticalStackLayout targetBlock, out int index))
             return;
 
         // Restyle IMMEDIATELY on every lyric switch - BEFORE the auto-follow
@@ -304,7 +312,7 @@ public partial class LyricsView : ContentView
             double idleSeconds = (DateTime.UtcNow - _lastUserScrollAt).TotalSeconds;
             if (idleSeconds < AutoFollowResumeDelaySeconds)
                 return;
-            bool inMiddle = IsInMiddleZone(targetBlock, index);
+            bool inMiddle = IsInMiddleZone(targetBlock!, index);
             if (idleSeconds < AutoFollowResumeForcedSeconds && !inMiddle)
                 return;
 
@@ -318,27 +326,202 @@ public partial class LyricsView : ContentView
             ApplyDistanceStyles(index);
         }
 
-        double hidden = ComputeHiddenBottom();
-        double visibleHeight = TimedLyricsScrollView.Height - hidden;
-        if (visibleHeight <= 0)
-            return; // lyric strip not visible (e.g. Medium state) - styling only
+        // Wrapped rows are split lazily once the labels exist. Splitting
+        // changes the block's laid-out height, so a scroll computed before it
+        // settles lands in the wrong place; defer a beat in that case.
+        if (EnsureRowSplit())
+        {
+            RequestCenter(lyric, animate, allowResume);
+            return;
+        }
 
-        double unclampedOffset = GetContentCenterY(targetBlock, index) - visibleHeight / 2;
+        // Collapsed 0s anchor line: its center is the very top of the content.
+        if (!targetBlock.IsVisible)
+        {
+            _ = ProgrammaticScrollAsync(0, animate);
+            return;
+        }
+
+        if (targetBlock.Height <= 0 || LyricsItemsHost.Height <= 0 ||
+            TimedLyricsScrollView.Height <= 0 || TimedLyricsScrollView.ContentSize.Height <= 0)
+        {
+            // This line has not been laid out yet. Wait for real geometry and
+            // scroll ONCE - see _pendingCenterLyric.
+            RequestCenter(lyric, animate, allowResume);
+            return;
+        }
+
+        double? centerOffset = ComputeCenterOffset(targetBlock, index);
+        if (centerOffset == null)
+        {
+            RequestCenter(lyric, animate, allowResume);
+            return;
+        }
+
         double maxOffset = Math.Max(0, TimedLyricsScrollView.ContentSize.Height - TimedLyricsScrollView.Height);
-        double targetOffset = Math.Clamp(unclampedOffset, 0, maxOffset);
-        bool clamped = Math.Abs(unclampedOffset - targetOffset) > 0.5; // line cannot reach center (song start/end)
+        double targetOffset = Math.Clamp(centerOffset.Value, 0, maxOffset);
 
-        // Centering diagnostics - the "feedback" line that follows reports the
-        // REAL measured position and any residual bias.
         System.Diagnostics.Debug.WriteLine(
-            $"[LyricsView] center: idx={index} lineCenterY={GetContentCenterY(targetBlock, index):F1} " +
-            $"viewportH={TimedLyricsScrollView.Height:F1} contentH={TimedLyricsScrollView.ContentSize.Height:F1} " +
-            $"hiddenBottom={hidden:F1} visibleH={visibleHeight:F1} target={targetOffset + _centerBiasDp:F1} " +
-            $"(raw {unclampedOffset:F1}, max {maxOffset:F1}, bias {_centerBiasDp:F1})");
+            $"[LyricsView] center: idx={index} viewportH={TimedLyricsScrollView.Height:F1} " +
+            $"contentH={TimedLyricsScrollView.ContentSize.Height:F1} target={targetOffset:F1} " +
+            $"(raw {centerOffset.Value:F1}, max {maxOffset:F1})");
 
-        // Scroll, then MEASURE the line's real on-screen position, snap it to
-        // the true center and learn the residual bias for next time.
-        _ = CenterWithFeedbackAsync(targetBlock, targetOffset, animate, allowLearn: !clamped);
+        _ = CenterAndVerifyAsync(targetBlock, targetOffset, animate);
+    }
+
+    /// <summary>
+    /// Scrolls the active line to the centre and then verifies ONCE with the
+    /// real on-screen geometry. The offset itself is exact when it is computed,
+    /// but the geometry can still settle afterwards (a wrapped line is split
+    /// into rows, the spacers are re-quantized, the pane finishes its resize) -
+    /// that late shift is what used to be corrected by a visible snap a moment
+    /// after the lyrics opened. One measured correction (no learned bias, no
+    /// feedback loop) lands it silently instead. A newer scroll supersedes this
+    /// one, so a fast lyric change can never be dragged back to the old line.
+    /// </summary>
+    private async System.Threading.Tasks.Task CenterAndVerifyAsync(
+        VerticalStackLayout block, double targetOffset, bool animate)
+    {
+        int token = await ProgrammaticScrollAsync(targetOffset, animate);
+
+        if (token != _scrollToken)
+            return; // another scroll (new active line / geometry pass) owns the list now
+
+        if (!block.IsVisible || block.Height <= 0)
+            return;
+
+        if (block.BindingContext is TimedLyric lyric && !lyric.IsActive)
+            return; // the active line moved while we were scrolling
+
+        double? measured = GetOnScreenCenterYDp(block);
+        double? ideal = GetIdealOnScreenCenterYDp();
+        if (measured == null || ideal == null)
+            return;
+
+        double delta = measured.Value - ideal.Value;
+        if (Math.Abs(delta) <= CenterVerifyToleranceDp)
+            return;
+
+        System.Diagnostics.Debug.WriteLine(
+            $"[LyricsView] center verify: residual {delta:F1}dp - correcting");
+
+        await ProgrammaticScrollAsync(TimedLyricsScrollView.ScrollY + delta, animate: false);
+    }
+
+    private bool TryFindBlock(TimedLyric lyric, out VerticalStackLayout block, out int index)
+    {
+        var children = LyricsItemsHost.Children;
+        for (int i = 0; i < children.Count; i++)
+        {
+            if (children[i] is VerticalStackLayout candidate &&
+                ReferenceEquals(candidate.BindingContext, lyric))
+            {
+                block = candidate;
+                index = i;
+                return true;
+            }
+        }
+
+        block = null!;
+        index = -1;
+        return false;
+    }
+
+    /// <summary>
+    /// Target scroll offset that puts the line's center in the middle of the
+    /// VISIBLE lyric strip. On Android this is measured from the native views:
+    /// the line's real on-screen center minus the visible strip's real center,
+    /// applied to the CURRENT scroll offset. That needs no hidden-strip model,
+    /// no nav-bar estimate and no learned bias - the previous residual-feedback
+    /// loop could learn a bogus bias from a mid-animation sample, which is why
+    /// the list sometimes sat a few lines off. Other platforms fall back to the
+    /// content-coordinate math.
+    /// </summary>
+    private double? ComputeCenterOffset(VerticalStackLayout block, int index)
+    {
+#if ANDROID
+        double? measuredCenter = GetOnScreenCenterYDp(block);
+        double? idealCenter = GetIdealOnScreenCenterYDp();
+        if (measuredCenter != null && idealCenter != null)
+            return TimedLyricsScrollView.ScrollY + (measuredCenter.Value - idealCenter.Value);
+#endif
+        double visibleHeight = TimedLyricsScrollView.Height;
+        if (visibleHeight <= 0)
+            return null;
+
+        return GetContentCenterY(block, index) - visibleHeight / 2;
+    }
+
+    /// <summary>
+    /// Queues a centering retry until the line has real geometry (see
+    /// _pendingCenterLyric). Bounded so a line that is never laid out (hidden
+    /// view) cannot leave a timer running all session.
+    /// </summary>
+    private void RequestCenter(TimedLyric lyric, bool animate, bool allowResume)
+    {
+        _pendingCenterLyric = lyric;
+        _pendingCenterAnimate = animate;
+        _pendingCenterAllowResume = allowResume;
+        _pendingCenterAttempts = 40; // ~2s at 50ms
+
+        // Geometry stability gate (see PendingCenterTick): a request arriving
+        // mid pane-resize must not scroll against a half-arranged viewport.
+        _pendingCenterLastHeight = -1;
+        _pendingCenterStableTicks = 0;
+
+        if (_pendingCenterTimerRunning)
+            return;
+
+        _pendingCenterTimerRunning = true;
+        Dispatcher.StartTimer(TimeSpan.FromMilliseconds(50), PendingCenterTick);
+    }
+
+    private bool PendingCenterTick()
+    {
+        if (_pendingCenterLyric == null)
+        {
+            _pendingCenterTimerRunning = false;
+            return false;
+        }
+
+        if (--_pendingCenterAttempts <= 0)
+        {
+            _pendingCenterLyric = null;
+            _pendingCenterTimerRunning = false;
+            return false;
+        }
+
+        if (TimedLyricsScrollView.Height <= 0 ||
+            TimedLyricsScrollView.ContentSize.Height <= 0 ||
+            LyricsItemsHost.Height <= 0)
+        {
+            return true; // control not measured yet
+        }
+
+        // Wait until the viewport height has stopped moving (pane resize /
+        // open animation). Scrolling while it is still changing lands on a
+        // geometry that no longer exists - the visible "snap" a moment later.
+        double viewportHeight = TimedLyricsScrollView.Height;
+        if (Math.Abs(viewportHeight - _pendingCenterLastHeight) > 0.5)
+        {
+            _pendingCenterLastHeight = viewportHeight;
+            _pendingCenterStableTicks = 0;
+            return true;
+        }
+        if (_pendingCenterStableTicks++ < 1)
+            return true;
+
+        TimedLyric lyric = _pendingCenterLyric;
+        if (!TryFindBlock(lyric, out VerticalStackLayout block, out _) ||
+            !block.IsVisible || block.Height <= 0)
+        {
+            return true; // line still laying out / row split in progress
+        }
+
+        _pendingCenterLyric = null;
+        _pendingCenterTimerRunning = false;
+        ScrollToLyric(lyric, _pendingCenterAnimate, _pendingCenterAllowResume);
+        return false;
     }
 
     /// <summary>
@@ -404,38 +587,6 @@ public partial class LyricsView : ContentView
 
     // ========================= Centering & geometry =========================
 
-    /// <summary>
-    /// Walks up the visual tree (Y + TranslationY) to find how much of the
-    /// ScrollView sits BELOW the visible screen edge. The player pane sizes its
-    /// expanded zone taller than the screen and pushes it down, so the bottom of
-    /// the lyrics viewport is clipped by the Border - centering must ignore that
-    /// hidden strip, otherwise the active line appears too low. The Android
-    /// navigation bar overlay is added on top of that.
-    /// </summary>
-    private double ComputeHiddenBottom()
-    {
-        double y = 0;
-        VisualElement? current = TimedLyricsScrollView;
-        VisualElement? root = null;
-
-        while (current != null)
-        {
-            y += current.Y + current.TranslationY;
-            root = current;
-            current = current.Parent as VisualElement;
-        }
-
-        if (root == null || root.Height <= 0 || TimedLyricsScrollView.Height <= 0)
-            return 0;
-
-        double visibleFromScrollViewTop = root.Height - y;
-        double hidden = Math.Max(0, TimedLyricsScrollView.Height - visibleFromScrollViewTop);
-
-        // Navigation buttons / gesture pill overlay the bottom of the screen on
-        // Android (edge-to-edge) - that strip is not usable for centering either.
-        return hidden + LyricsPlatformInsets.GetBottomInsetDp(root.Height);
-    }
-
     /// <summary>Center of the target line block in ScrollView content coordinates.</summary>
     private double GetContentCenterY(VerticalStackLayout block, int index)
     {
@@ -455,8 +606,7 @@ public partial class LyricsView : ContentView
 
     private bool IsInMiddleZone(VerticalStackLayout block, int index)
     {
-        double hidden = ComputeHiddenBottom();
-        double visibleHeight = TimedLyricsScrollView.Height - hidden;
+        double visibleHeight = TimedLyricsScrollView.Height;
         if (visibleHeight <= 0)
             return false;
 
@@ -466,38 +616,29 @@ public partial class LyricsView : ContentView
 
     /// <summary>
     /// Keeps the top/bottom padding in sync so the FIRST and LAST lines can be
-    /// centered: top = HALF the visible viewport, bottom = top + the hidden
-    /// bottom strip (Android nav-bar area / clipped zone padding). The bottom
-    /// spacer must be LONGER in content coordinates because its lowest part is
-    /// covered by the nav bar - with both spacers EQUAL the visible blank below
-    /// the last line came out SHORTER than the one above the first line (the
-    /// whole list looked shifted down). Quantized at 8dp - the old 40dp quantum
-    /// is what used to round the inset up and make the bottom look 1-2 lines
-    /// too long.
+    /// centered: HALF the visible viewport above the first line and below the
+    /// last one. The spacers are deliberately equal - the view is clipped to the
+    /// pane's media slot, so content beyond its height is unreachable rather
+    /// than hidden behind the navigation bar. Quantized at 8dp so sub-pixel
+    /// size notifications during the pane animation cannot thrash layout.
     /// </summary>
     private void UpdateSpacers()
     {
         if (TimedLyricsScrollView.Height <= 0)
             return;
 
-        double hidden = ComputeHiddenBottom();
-        double visible = Math.Max(0, TimedLyricsScrollView.Height - hidden);
-        double half = Math.Max(0, Math.Round((visible / 2) / SpacerQuantum) * SpacerQuantum);
-        double hiddenQ = Math.Max(0, Math.Round(hidden / SpacerQuantum) * SpacerQuantum);
+        double half = Math.Max(0, Math.Round((TimedLyricsScrollView.Height / 2) / SpacerQuantum) * SpacerQuantum);
 
         if (Math.Abs(TopSpacer.HeightRequest - half) > 0.5)
             TopSpacer.HeightRequest = half;
 
-        double bottom = half + hiddenQ;
-        if (Math.Abs(BottomSpacer.HeightRequest - bottom) > 0.5)
-            BottomSpacer.HeightRequest = bottom;
+        if (Math.Abs(BottomSpacer.HeightRequest - half) > 0.5)
+            BottomSpacer.HeightRequest = half;
 
-        // VerticalOptions=Center centers inside THIS view's full height, whose
-        // bottom edge can still sit under the Android nav bar (edge-to-edge) -
-        // a bottom margin of that inset shifts the centered prompt back to the
-        // true visible center.
-        if (Math.Abs(NoLyricsPrompt.Margin.Bottom - hiddenQ) > 0.5)
-            NoLyricsPrompt.Margin = new Thickness(0, 0, 0, hiddenQ);
+        // The prompt is centred inside this (already inset-free) view; drop any
+        // margin an older build may have left behind.
+        if (NoLyricsPrompt.Margin.Bottom != 0)
+            NoLyricsPrompt.Margin = new Thickness(0);
     }
 
     private void OnSizeChanged(object? sender, EventArgs e)
@@ -505,25 +646,32 @@ public partial class LyricsView : ContentView
         if (double.IsNaN(Height) || Height <= 0)
             return;
 
-        // The learned centering bias belongs to the geometry it was measured
-        // in (Medium vs Full screen have different hidden-strip/inset errors).
-        // Keeping it across a size change made the whole list sit visibly too
-        // low or too high ("still offset") until the next lyric switch - drop
-        // it here so the feedback loop re-learns the residual for THIS size.
-        if (Math.Abs(Height - _lastBiasHeight) > 1)
+        // Geometry changed (rotation, Medium<->Full). Re-center the active line
+        // for the NEW viewport once layout has settled; the old code dropped a
+        // learned bias and only corrected on the next lyric switch, so the
+        // list could sit visibly off until then.
+        if (Math.Abs(Height - _lastGeometryHeight) > 1)
         {
-            _centerBiasDp = 0;
-            _lastBiasHeight = Height;
+            _lastGeometryHeight = Height;
+            TimedLyric? activeNow = FindActiveLyric();
+            if (activeNow != null && _isFollowing)
+                RequestCenter(activeNow, animate: false, allowResume: false);
         }
 
         EnsureItemsHooked();
         UpdateSpacers();
 
         // A size change can re-wrap every line - refresh the per-wrapped-row
-        // split (a cheap no-op when the width did not change) and refresh the
-        // measurement retry budget.
-        _splitRetriesLeft = 20;
-        EnsureRowSplit();
+        // split and its measurement retry budget. Row structure only depends
+        // on WIDTH, though: during the pane's resize animation the height
+        // changes every frame while the width stays put, and running the
+        // full split pass per frame is pure overhead.
+        if (Math.Abs(Width - _lastSplitWidth) > 0.5)
+        {
+            _lastSplitWidth = Width;
+            _splitRetriesLeft = 20;
+            EnsureRowSplit();
+        }
 
         // Scroll adjustments right after a layout change are NOT user scrolls
         _suppressUserScrollUntil = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
@@ -557,8 +705,11 @@ public partial class LyricsView : ContentView
         }
     }
 
-    private async System.Threading.Tasks.Task ProgrammaticScrollAsync(double offset, bool animate)
+    private async System.Threading.Tasks.Task<int> ProgrammaticScrollAsync(double offset, bool animate)
     {
+        // Token: every scroll supersedes the previous one's verification pass.
+        int token = ++_scrollToken;
+
         // Window must cover the whole animation (MAUI's animated scroll runs
         // ~500ms) plus stray trailing Scrolled events, so none of them are
         // mistaken for user interaction. Unlike a counter it can never leak.
@@ -578,63 +729,11 @@ public partial class LyricsView : ContentView
             if (settleBuffer > _programmaticScrollUntil)
                 _programmaticScrollUntil = settleBuffer;
         }
+
+        return token;
     }
 
-    // ====================== Measured centering feedback ======================
-
-    /// <summary>
-    /// Scrolls to the target, then MEASURES where the active line really ended
-    /// up on screen (native view coordinates, dp). If it is off the ideal
-    /// center by more than the tolerance, an instant corrective scroll snaps
-    /// it into place and the measured residual is learned (_centerBiasDp) and
-    /// pre-applied to every following centering target - so after the first
-    /// correction, subsequent lyric switches land dead-center with no jump.
-    /// This absorbs ANY constant geometry error instead of modeling it.
-    /// </summary>
-    private async System.Threading.Tasks.Task CenterWithFeedbackAsync(VerticalStackLayout targetBlock, double targetOffset, bool animate, bool allowLearn)
-    {
-        await ProgrammaticScrollAsync(targetOffset + _centerBiasDp, animate);
-
-        // One layout pass to settle. (The scroll await above has its own
-        // try/catch, so it cannot throw; if the animated task never completes
-        // the time-window guard still keeps everything else safe.)
-        await System.Threading.Tasks.Task.Delay(animate ? 80 : 16);
-
-        // The collapsed 0s anchor line (IsVisible=False via the XAML
-        // DataTrigger) has no meaningful native geometry - Android reports
-        // location 0,0 for GONE views - so measuring it would poison the
-        // learned bias (a likely source of the intermittent "still offset"
-        // look right after a track change). Estimate-only centering for it.
-        if (!targetBlock.IsVisible)
-            return;
-
-        double? measured = GetOnScreenCenterYDp(targetBlock);
-        double? ideal = GetIdealOnScreenCenterYDp();
-        if (measured == null || ideal == null)
-            return; // cannot measure (no handler yet / non-Android) - estimate-only centering
-
-        // Ignore the sample if the active line changed while we were measuring.
-        bool stillActive = targetBlock.BindingContext is TimedLyric tl && tl.IsActive;
-        double delta = measured.Value - ideal.Value;
-
-        System.Diagnostics.Debug.WriteLine(
-            $"[LyricsView] feedback: measured={measured.Value:F1} ideal={ideal.Value:F1} delta={delta:F1} " +
-            $"biasWas={_centerBiasDp:F1} learn={(allowLearn && stillActive ? 1 : 0)}");
-
-        if (Math.Abs(delta) <= FeedbackToleranceDp)
-            return;
-
-        if (!allowLearn)
-            return; // the line cannot reach the center (song start/end): the scroll
-                    // already clamped, so a corrective pass is a guaranteed no-op
-
-        if (stillActive)
-            _centerBiasDp = Math.Clamp(_centerBiasDp + delta, -200, 200);
-
-        // Instant corrective scroll: moving the content down by delta moves
-        // the line up by delta, onto the exact center.
-        await ProgrammaticScrollAsync(TimedLyricsScrollView.ScrollY + delta, animate: false);
-    }
+    // ====================== Centering helpers (Android) ======================
 
 #if ANDROID
     /// <summary>Real on-screen Y (dp) of an element's center, measured from its native view.</summary>
@@ -660,10 +759,13 @@ public partial class LyricsView : ContentView
     }
 
     /// <summary>
-    /// Ideal on-screen Y (dp) for a centered line: the middle of the
-    /// ScrollView's VISIBLE strip - from its real top on screen down to the
-    /// window bottom, minus the navigation-bar area when the window extends
-    /// under it. Measured in the same coordinate space as GetOnScreenCenterYDp.
+    /// Ideal on-screen Y (dp) for a centred line: the middle of the ScrollView
+    /// as it is actually laid out. The ScrollView is clipped to MediaSlot and
+    /// is exactly the visible lyric strip, so its own centre IS the middle of
+    /// the visible strip. Measuring the window bottom instead (the old code)
+    /// counted the transport controls and the nav-bar inset that sit BELOW the
+    /// strip - that placed the target far below the real middle, which is why
+    /// the active line never looked centred.
     /// </summary>
     private double? GetIdealOnScreenCenterYDp()
     {
@@ -676,20 +778,12 @@ public partial class LyricsView : ContentView
             if (density <= 0)
                 return null;
 
-            int[] loc = new int[2];
-            svView.GetLocationOnScreen(loc);
-            double svTop = loc[1] / density;
-
-            var decor = Microsoft.Maui.ApplicationModel.Platform.CurrentActivity?.Window?.DecorView;
-            if (decor == null)
+            if (svView.Height <= 0)
                 return null;
 
-            int[] dloc = new int[2];
-            decor.GetLocationOnScreen(dloc);
-            double windowBottom = (dloc[1] + decor.Height) / density;
-
-            double inset = LyricsPlatformInsets.GetBottomInsetDp(decor.Height / density);
-            return svTop + (windowBottom - inset - svTop) / 2.0;
+            int[] loc = new int[2];
+            svView.GetLocationOnScreen(loc);
+            return (loc[1] + svView.Height / 2.0) / density;
         }
         catch
         {
@@ -986,7 +1080,11 @@ public partial class LyricsView : ContentView
         _karaokeCurrent = GetThemeColor("AccentColor", Color.FromArgb("#7C4DFF"));
         _karaokeUpcoming = GetThemeColor("MutedColor", Color.FromArgb("#989C9F"));
 
-        var rows = new List<(Label Row, string PlainText, List<(int WordIndex, string Text)> Spans)>();
+        // One FormattedString per row, built ONCE: the cursor pass below only
+        // recolors these Span instances. Rebuilding the spans on every word
+        // made MAUI tear down and re-create the native SpannableString (and
+        // re-layout the label) several times a second.
+        var rows = new List<(Label Row, string PlainText, List<(int WordIndex, Span Span)> Spans)>();
         int searchFrom = 0;
         foreach (var child in block.Children)
         {
@@ -999,7 +1097,8 @@ public partial class LyricsView : ContentView
             int rowEnd = rowStart + rowText.Length;
             searchFrom = rowEnd;
 
-            var spans = new List<(int WordIndex, string Text)>();
+            var fs = new FormattedString();
+            var spans = new List<(int WordIndex, Span Span)>();
             for (int w = 0; w < words.Count; w++)
             {
                 var (ws, wl) = wordRanges[w];
@@ -1007,10 +1106,15 @@ public partial class LyricsView : ContentView
                 int overlapEnd = Math.Min(ws + wl, rowEnd);
                 if (overlapEnd <= overlapStart)
                     continue;
-                spans.Add((w, lineText.Substring(overlapStart, overlapEnd - overlapStart)));
+                var span = new Span { Text = lineText.Substring(overlapStart, overlapEnd - overlapStart) };
+                fs.Spans.Add(span);
+                spans.Add((w, span));
             }
             if (spans.Count > 0)
+            {
+                row.FormattedText = fs;
                 rows.Add((row, rowText, spans));
+            }
         }
 
         if (rows.Count == 0)
@@ -1021,15 +1125,16 @@ public partial class LyricsView : ContentView
         _karaokeWords = words;
         _karaokeRows = rows;
         _activeWordIndex = -1;
-        _lastWordCursorPosMs = -1;
 
         // First render at the CURRENT position (a line that activated mid-way
         // starts with its already-sung words lit, not from word zero).
         double posMs = ReadPlaybackPositionMs();
         int wi = FindWordIndex(words, posMs);
         _activeWordIndex = wi;
-        _lastWordCursorPosMs = posMs;
         RenderKaraokeCursor(wi);
+
+        // Only a word-synced line needs the cursor timer.
+        _wordCursorTimer?.Start();
     }
 
     /// <summary>
@@ -1056,7 +1161,9 @@ public partial class LyricsView : ContentView
         _karaokeLyric = null;
         _karaokeWords = null;
         _activeWordIndex = -1;
-        _lastWordCursorPosMs = -1;
+
+        // No word-synced line is attached - let the cursor timer idle.
+        _wordCursorTimer?.Stop();
     }
 
     /// <summary>
@@ -1068,7 +1175,10 @@ public partial class LyricsView : ContentView
     private void OnWordCursorTick(object? sender, EventArgs e)
     {
         if (_karaokeWords == null || _karaokeBlock == null)
+        {
+            _wordCursorTimer?.Stop(); // nothing word-synced attached
             return;
+        }
 
         if (BindingContext is not MainViewModel vm || !vm.WordSyncEnabled)
         {
@@ -1080,22 +1190,25 @@ public partial class LyricsView : ContentView
             return; // hidden (mini pane) - nothing to animate
 
         double posMs = ReadPlaybackPositionMs();
-        if (posMs == _lastWordCursorPosMs)
-            return; // paused or unchanged tick
-        _lastWordCursorPosMs = posMs;
 
         int wi = FindWordIndex(_karaokeWords, posMs);
         if (wi == _activeWordIndex)
-            return;
+            return; // the cursor did not move (paused / between words)
         _activeWordIndex = wi;
         RenderKaraokeCursor(wi);
     }
 
-    /// <summary>Position in milliseconds from the VM (0 when unreadable).</summary>
+    /// <summary>
+    /// Position in milliseconds, interpolated between player reports while
+    /// playing - see MainViewModel.GetInterpolatedPositionSeconds. Reading the
+    /// raw CurrentPositionSeconds here put the word cursor up to a full
+    /// UI-throttle interval (plus the player's report burst) behind the audio,
+    /// which is why words seemed to light up late.
+    /// </summary>
     private double ReadPlaybackPositionMs()
     {
         if (BindingContext is MainViewModel vm)
-            return Math.Max(0, vm.CurrentPositionSeconds) * 1000.0;
+            return Math.Max(0, vm.GetInterpolatedPositionSeconds()) * 1000.0;
         return 0;
     }
 
@@ -1120,24 +1233,23 @@ public partial class LyricsView : ContentView
     }
 
     /// <summary>
-    /// Re-renders every mapped row's FormattedString with the cursor at
-    /// wordIndex: sung words bright, current word accent, upcoming muted.
-    /// A block is 1-3 rows of ~6-10 spans - rebuilt wholesale per cursor move
-    /// (a few times per second), far cheaper than any per-row bookkeeping.
+    /// Moves the cursor to wordIndex: sung words bright, current word accent,
+    /// upcoming muted. Only the TextColor of the already-built spans changes -
+    /// no FormattedString is re-created, so the native text layout is not
+    /// rebuilt per word.
     /// </summary>
     private void RenderKaraokeCursor(int wordIndex)
     {
-        foreach (var (row, _, spans) in _karaokeRows)
+        foreach (var (_, _, spans) in _karaokeRows)
         {
-            var fs = new FormattedString();
-            foreach (var (wi, text) in spans)
+            foreach (var (wi, span) in spans)
             {
                 Color c = wi == wordIndex ? _karaokeCurrent
                     : wi < wordIndex ? _karaokeSung
                     : _karaokeUpcoming;
-                fs.Spans.Add(new Span { Text = text, TextColor = c });
+                if (span.TextColor != c)
+                    span.TextColor = c;
             }
-            row.FormattedText = fs;
         }
     }
 
@@ -1207,7 +1319,7 @@ public partial class LyricsView : ContentView
     /// Non-Android platforms keep whole lines (no split support there - the
     /// effects then style per line, as before).
     /// </summary>
-    private void EnsureRowSplit()
+    private bool EnsureRowSplit()
     {
         bool anySplit = false;
         bool anyPending = false;
@@ -1282,9 +1394,19 @@ public partial class LyricsView : ContentView
             Dispatcher.DispatchDelayed(TimeSpan.FromMilliseconds(80), () =>
             {
                 _splitRetryQueued = false;
-                EnsureRowSplit();
+                if (EnsureRowSplit() && _isFollowing)
+                {
+                    // Splitting changed the block heights under the list -
+                    // the scroll computed before it is stale. Re-center once
+                    // the pass settles instead of leaving the highlight off.
+                    TimedLyric? active = FindActiveLyric();
+                    if (active != null)
+                        RequestCenter(active, animate: false, allowResume: false);
+                }
             });
         }
+
+        return anySplit;
     }
 
     /// <summary>
@@ -1319,7 +1441,10 @@ public partial class LyricsView : ContentView
             // TextView exposes its text paint as Paint (typed TextPaint in the
             // Android binding) - copy it so StaticLayout measurement uses the
             // exact same typeface, size and styling as the real rendering.
-            var paint = new global::Android.Text.TextPaint(tv.Paint);
+            // Both are Java objects: dispose them or every split measurement
+            // leaves a JNI global reference behind (GC pressure / progressive
+            // lag after a few dozen tracks).
+            using var paint = new global::Android.Text.TextPaint(tv.Paint);
 
             global::Android.Text.StaticLayout layout;
             if (OperatingSystem.IsAndroidVersionAtLeast(23))
@@ -1340,18 +1465,21 @@ public partial class LyricsView : ContentView
 #pragma warning restore CS0618
             }
 
-            int lines = layout.LineCount;
-            var segments = new List<string>(lines);
-            for (int l = 0; l < lines; l++)
+            using (layout)
             {
-                int start = layout.GetLineStart(l);
-                int end = layout.GetLineEnd(l);
-                string segment = text.Substring(start, end - start).TrimEnd();
-                if (segment.Length > 0)
-                    segments.Add(segment);
-            }
+                int lines = layout.LineCount;
+                var segments = new List<string>(lines);
+                for (int l = 0; l < lines; l++)
+                {
+                    int start = layout.GetLineStart(l);
+                    int end = layout.GetLineEnd(l);
+                    string segment = text.Substring(start, end - start).TrimEnd();
+                    if (segment.Length > 0)
+                        segments.Add(segment);
+                }
 
-            return segments.Count > 0 ? segments : new List<string> { text };
+                return segments.Count > 0 ? segments : new List<string> { text };
+            }
         }
         catch
         {
@@ -1531,6 +1659,7 @@ public partial class LyricsView : ContentView
         _isFollowing = true;
         _lastUserScrollAt = DateTime.MinValue;
         _splitRetriesLeft = 20; // fresh content - fresh measurement budget
+        _pendingCenterLyric = null; // a request for the OLD list is meaningless now
         System.Diagnostics.Debug.WriteLine("[LyricsView] auto-follow ON (track changed)");
         // Deferred + coalesced: no synchronous full styling pass on the UI
         // thread while the track switch is still settling.
@@ -1595,56 +1724,5 @@ public partial class LyricsView : ContentView
         base.OnBindingContextChanged();
         EnsureItemsHooked();
         ScheduleDistanceStyles(clearCache: true);
-    }
-}
-
-/// <summary>
-/// Bottom system-bar (navigation buttons / gesture pill) inset in
-/// device-independent pixels. 0 when the window does not extend under the
-/// system bars (i.e. the system already reserved them outside the window).
-/// </summary>
-internal static class LyricsPlatformInsets
-{
-    public static double GetBottomInsetDp(double rootHeightDp)
-    {
-#if ANDROID
-        try
-        {
-            if (rootHeightDp <= 0)
-                return 0;
-
-            var activity = Microsoft.Maui.ApplicationModel.Platform.CurrentActivity;
-            var insets = activity?.Window?.DecorView?.RootWindowInsets;
-            if (insets is null)
-                return 0;
-
-            int bottomPx = 0;
-            if (OperatingSystem.IsAndroidVersionAtLeast(30))
-            {
-                var bars = insets.GetInsetsIgnoringVisibility(Android.Views.WindowInsets.Type.SystemBars());
-                bottomPx = bars?.Bottom ?? 0;
-            }
-
-            if (bottomPx <= 0)
-                return 0;
-
-            // Only subtract when the page really extends under the system bars
-            // (edge-to-edge). If the window is shorter than the screen, the bars
-            // are already reserved OUTSIDE of it and must not be subtracted.
-            var display = Microsoft.Maui.Devices.DeviceDisplay.MainDisplayInfo;
-            double density = display.Density <= 0 ? 1 : display.Density;
-            double screenHdp = display.Height / density;
-            if (rootHeightDp < screenHdp - 2)
-                return 0;
-
-            return bottomPx / density;
-        }
-        catch
-        {
-            return 0;
-        }
-#else
-        return 0;
-#endif
     }
 }

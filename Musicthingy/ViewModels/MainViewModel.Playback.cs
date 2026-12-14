@@ -66,6 +66,13 @@ public partial class MainViewModel
     private DateTime _lastPositionSave = DateTime.MinValue;
     private bool _isDragging;
 
+    // Monotonic timestamp of the last position report. ExoPlayer reports in
+    // bursts and the UI throttles updates to ~64ms, so CurrentPositionSeconds
+    // alone lags the audio - word-synced lyrics lit up visibly late. The
+    // interpolated getter below advances that last report by the elapsed
+    // monotonic time while playing.
+    private long _positionAnchorTicks;
+
     private bool _pauseOnLoad = false;
 
     // Auto-Play on Startup off (the default): RestorePlaybackState shows the
@@ -476,6 +483,35 @@ public partial class MainViewModel
         SyncActiveLyric(TimeSpan.FromSeconds(Math.Max(0, CurrentPositionSeconds)));
 
         SyncOSPlaybackState();
+    }
+
+    partial void OnCurrentPositionSecondsChanged(double value)
+        => _positionAnchorTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+
+    partial void OnIsPlayingChanged(bool value)
+        => _positionAnchorTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+
+    /// <summary>
+    /// Playback position advanced with the wall clock since the last report.
+    /// Use this for anything that must line up with the audio to the
+    /// millisecond (the karaoke word cursor); UI labels keep using
+    /// CurrentPositionSeconds, which is already throttled by design.
+    /// </summary>
+    public double GetInterpolatedPositionSeconds()
+    {
+        double baseSeconds = CurrentPositionSeconds;
+        if (!IsPlaying)
+            return baseSeconds;
+
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        double elapsed = (now - _positionAnchorTicks) / (double)System.Diagnostics.Stopwatch.Frequency;
+
+        // 0 = never anchored; >5s = stale anchor (paused/resumed without a
+        // report, or a clock oddity) - fall back rather than jump the cursor.
+        if (elapsed <= 0 || elapsed > 5)
+            return baseSeconds;
+
+        return Math.Max(0, baseSeconds + elapsed);
     }
 
     partial void OnCurrentPositionChanged(TimeSpan value)

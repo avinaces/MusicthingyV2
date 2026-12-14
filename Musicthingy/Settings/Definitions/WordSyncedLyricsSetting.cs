@@ -14,7 +14,7 @@ public class WordSyncedLyricsSetting : BaseSetting<bool>
     public override string Key => "WordSyncedLyrics";
     public override string Title => "Word-Synced Lyrics";
     public override string Icon => "audio_waveform_icon.png";
-    protected override string GetBaseDescription() => "Highlight lyrics word by word when LRCLIB provides word-level timing (used on the next Find Lyrics).";
+    protected override string GetBaseDescription() => "Highlight lyrics word by word when LRCLIB provides word-level timing.";
     public override SettingCategory Category => SettingCategory.General;
-    public override bool DefaultValue => false;
+    public override bool DefaultValue => true;
 }

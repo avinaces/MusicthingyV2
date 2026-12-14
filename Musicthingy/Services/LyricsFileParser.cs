@@ -269,8 +269,19 @@ public static class LyricsFileParser
         // Untimed lines cannot participate in a synced list: drop them.
         docLines.RemoveAll(l => l.StartMs < 0);
 
-        // Defensive ordering (stable): lines by start, words by start.
-        docLines.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+        // Defensive ordering. List.Sort is UNSTABLE for equal timestamps, so
+        // tied lines/words could swap order between loads (the "same lyrics
+        // come out in a different order sometimes" report). Order by time and
+        // break ties with the original document position.
+        var orderedLines = docLines
+            .Select((line, index) => (line, index))
+            .OrderBy(item => item.line.StartMs)
+            .ThenBy(item => item.index)
+            .Select(item => item.line)
+            .ToList();
+        docLines.Clear();
+        docLines.AddRange(orderedLines);
+
         bool hasWordSync = false;
         foreach (var line in docLines)
         {
@@ -279,7 +290,14 @@ public static class LyricsFileParser
                 line.End = TimeSpan.FromMilliseconds(line.EndMs);
 
             line.Words.RemoveAll(w => w.StartMsValue < 0);
-            line.Words.Sort((a, b) => a.StartMsValue.CompareTo(b.StartMsValue));
+            var orderedWords = line.Words
+                .Select((word, index) => (word, index))
+                .OrderBy(item => item.word.StartMsValue)
+                .ThenBy(item => item.index)
+                .Select(item => item.word)
+                .ToList();
+            line.Words.Clear();
+            line.Words.AddRange(orderedWords);
             foreach (var w in line.Words)
                 w.Start = TimeSpan.FromMilliseconds(w.StartMsValue);
 
