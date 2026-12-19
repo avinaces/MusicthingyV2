@@ -22,13 +22,17 @@ namespace Musicthingy.Services;
 // ────────────────────────────────────────────────────────────────────────────
 // YoutubeResolverService — YouTube stream resolution with multi-client fallback.
 //
-// Client chain (v8.1, Nov 2026):
-//   anonymous: VISIONOS → TVHTML5 (Samsung TV) → WEB (anon)
-//   authed:    VISIONOS → TVHTML5 → WEB_EMBEDDED_PLAYER → WEB (authed) → WEB (anon)
-//   yt-dlp's own production defaults, for reference (2026.10.26):
-//     anonymous: tv_samsung → visionos → web
-//     authed:    web_embedded → tv_samsung → web
-//     premium:   web_creator → tv_samsung → web
+// Client chain (v9.5, Dec 2026):
+//   anonymous: TVHTML5 (Samsung TV, anon) → VISIONOS (anon) → WEB (anon) → MWEB (anon)
+//   authed:    TVHTML5 → TVHTML5 (anon) → WEB_EMBEDDED_PLAYER → WEB → VISIONOS (anon)
+//              → WEB (anon) → MWEB (anon)
+//   yt-dlp's own production defaults, for reference (2026.12.18):
+//     tv_samsung first, then visionos; authed adds web_embedded → web.
+//   VISIONOS used to be first here, but YouTube's Dec 2026 range-limit
+//   experiment (triggered by some account visitorData values) lets a
+//   VISIONOS URL pass a tiny Range probe and then 403 any range above ~1 MiB,
+//   breaking both TrackCacheService's 4 MiB chunks and ExoPlayer. TVHTML5
+//   sends no visitorData and returns URLs that allow full-range reads.
 //   Last: YoutubeExplode (with cookies if available) — cipher deciphering fallback.
 //
 // v8.2 (Nov 2026): every WEB-family / TVHTML5 /player payload now carries
@@ -85,6 +89,12 @@ public partial class YouTubeResolverService
     private const int ManifestFetchTimeoutSeconds = 60;
     private const int VideoInfoFetchTimeoutSeconds = 10;
     private const int MaxClientAttempts = 2;
+    // Probe at least one full 4 MiB cache chunk (matching TrackCacheService's
+    // chunk size). Some googlevideo URLs answer a 1-byte Range probe with 206
+    // but reject any range above ~1 MiB with 403 (seen with an account
+    // visitorData bucketed into YouTube's range-limit experiment), which would
+    // pass a 0-0 probe and then fail both ExoPlayer and the cache downloader.
+    private const int StreamProbeRangeBytes = 4 * 1024 * 1024;
 
     // How many cipher formats one client may probe before it is considered
     // blocked. TVHTML5's deciphered URLs fail per-stream (one itag 403s while
@@ -910,17 +920,17 @@ public partial class YouTubeResolverService
         {
             clientsToTry = new()
             {
-                (InnerTubeClients.VisionOS, false),
-
                 // tv_samsung (clientName TVHTML5, Samsung Tizen smart TV):
-                // yt-dlp's #1 default client for EVERYONE as of Oct 2026 — no
-                // PO token required, returns direct URLs, supports cookies.
+                // yt-dlp's #1 default client for EVERYONE as of Dec 2026 —
+                // no PO token required, returns direct URLs, supports cookies.
+                // First: the authenticated TVHTML5 request carries no account
+                // visitorData, so it avoids the range-limit experiment some
+                // visitorData values trigger on VISIONOS URLs (~1 MiB cap).
                 (InnerTubeClients.TvSamsung, HasAuthentication),
             };
 
             if (HasAuthentication)
             {
-                // yt-dlp's authenticated defaults: web_embedded → tv_samsung → web.
                 // v9.1: an ANONYMOUS tv_samsung retry right after the
                 // authenticated one. yt-dlp pulls this track's full 217s from
                 // tv_samsung anonymously on this very IP, while our
@@ -928,10 +938,14 @@ public partial class YouTubeResolverService
                 // that 403s on some runs — YouTube's per-request toggle, so the
                 // authenticated client must not be the only TV attempt.
                 clientsToTry.Add((InnerTubeClients.TvSamsung, false));
+                // Web-family fallbacks (authenticated first, then anonymous WEB).
                 clientsToTry.Add((InnerTubeClients.WebEmbedded, true));
                 clientsToTry.Add((InnerTubeClients.Web, true));
                 Trace($"[Resolve] Authentication detected ({(HasCookies ? "cookies" : "oauth")}) — WEB_EMBEDDED_PLAYER + WEB added to fallback chain");
             }
+
+            // VISIONOS after the TV routes (anonymous fallback, no EJS).
+            clientsToTry.Add((InnerTubeClients.VisionOS, false));
 
             // Anonymous WEB (v8.1): the Web-family SABR fallback that the
             // built-in WebPO tokens attach to. v8.9: placed BEFORE MWEB so its
@@ -1997,8 +2011,17 @@ public partial class YouTubeResolverService
             }
 
             string playerId = idMatch.Groups[1].Value;
+            // YouTube's current player JS is the "tcl" build (8-digit sts,
+            // e.g. 20802001). The legacy player_ias/player_es6 builds have an
+            // older sts (20802) and their n/s signature solvers disagree with
+            // the URLs YouTube issues today, so try the tcl variants first
+            // (same order yt-dlp uses). Keep the legacy names as fallback in
+            // case YouTube retires the tcl suffix.
             string[] candidates =
             [
+                $"https://www.youtube.com/s/player/{playerId}/player_es6_tcl.vflset/en_US/base.js",
+                $"https://www.youtube.com/s/player/{playerId}/player_ias_tcl.vflset/en_US/base.js",
+                $"https://www.youtube.com/s/player/{playerId}/tv-player-ias-tcl.vflset/tv-player-ias-tcl.js",
                 $"https://www.youtube.com/s/player/{playerId}/player_ias.vflset/en_US/base.js",
                 $"https://www.youtube.com/s/player/{playerId}/player_es6.vflset/en_US/base.js",
             ];
@@ -2071,7 +2094,7 @@ public partial class YouTubeResolverService
 
             using HttpRequestMessage req = new(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("User-Agent", userAgent);
-            req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+            req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, StreamProbeRangeBytes - 1);
 
             using HttpResponseMessage resp = await _innerTubeClient.SendAsync(
                 req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);

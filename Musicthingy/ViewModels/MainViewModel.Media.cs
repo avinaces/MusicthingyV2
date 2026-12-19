@@ -174,7 +174,7 @@ public partial class MainViewModel
 
     private async Task PreloadNextTrackAsync(CancellationToken cancellationToken)
     {
-        if (PlaybackQueue == null || PlaybackQueue.Count == 0 || CurrentTrack == null)
+        if (PlaybackQueue == null || PlaybackQueue.Count <= 1 || CurrentTrack == null)
             return;
 
         try

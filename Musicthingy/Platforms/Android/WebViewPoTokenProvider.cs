@@ -132,7 +132,8 @@ internal static class WebViewPoTokenProvider
         })();
         """;
 
-    private const string EjsLibUrl = "https://github.com/yt-dlp/ejs/releases/download/0.8.0/yt.solver.lib.min.js";    private const string EjsCoreUrl = "https://github.com/yt-dlp/ejs/releases/download/0.8.0/yt.solver.core.min.js";
+    private const string EjsLibUrl = "https://github.com/yt-dlp/ejs/releases/download/0.9.0/yt.solver.lib.min.js";
+    private const string EjsCoreUrl = "https://github.com/yt-dlp/ejs/releases/download/0.9.0/yt.solver.core.min.js";
     private static readonly HttpClient _ejsHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
     private static readonly Dictionary<(string PlayerUrl, string N), string> _nCache = new();
     private static readonly Dictionary<(string PlayerUrl, string S), string> _sCache = new();
@@ -556,8 +557,8 @@ internal static class WebViewPoTokenProvider
         try
         {
             string appDir = Microsoft.Maui.Storage.FileSystem.AppDataDirectory;
-            string libPath = Path.Combine(appDir, "ejs_0.8.0_lib.min.js");
-            string corePath = Path.Combine(appDir, "ejs_0.8.0_core.min.js");
+            string libPath = Path.Combine(appDir, "ejs_0.9.0_lib.min.js");
+            string corePath = Path.Combine(appDir, "ejs_0.9.0_core.min.js");
 
             if (!File.Exists(libPath))
             {
@@ -627,9 +628,28 @@ internal static class WebViewPoTokenProvider
                 })();
                 """;
 
-            // lib must be assigned to globalThis BEFORE coreJs executes (core expects meriyah/astring globals).
+            // lib must be assigned to globalThis BEFORE coreJs executes. EJS
+            // 0.9 expects a CommonJS-style require() for its bundled meriyah /
+            // astring parser, so the shim must exist before core runs.
             _ = await EvalAsync(libJs).ConfigureAwait(false);
-            _ = await EvalAsync("if (typeof lib !== 'undefined') Object.assign(globalThis, lib);").ConfigureAwait(false);
+            _ = await EvalAsync("""
+                (() => {
+                  const box = (typeof lib !== 'undefined') ? lib : globalThis.lib;
+                  if (box) globalThis.__mtEjsLib = box;
+                  if (typeof globalThis.require !== 'function') {
+                    globalThis.require = (name) => {
+                      const root = globalThis.__mtEjsLib || {};
+                      const mods = root.lib || root;
+                      const m = mods[name];
+                      if (!m) throw new Error('Missing EJS library: ' + name);
+                      return m;
+                    };
+                  }
+                  if (typeof globalThis.structuredClone !== 'function') {
+                    globalThis.structuredClone = (x) => JSON.parse(JSON.stringify(x));
+                  }
+                })();
+                """).ConfigureAwait(false);
             _ = await EvalAsync(coreJs).ConfigureAwait(false);
             _ = await EvalAsync(bridgeJs).ConfigureAwait(false);
 
